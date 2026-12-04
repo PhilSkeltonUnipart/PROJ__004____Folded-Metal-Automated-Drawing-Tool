@@ -2,13 +2,16 @@ Option Explicit On
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.4.0
+' V0.5.0
 '
 ' Generates 5-view A3 bend drawings with:
-'   - Flat Pattern view with native inline Bend Notes
+'   - Enlarged Flat Pattern view with native inline Bend Notes
 '     (Direction, Angle & Inner Radius) above each bend line
-'   - Folded Front, Plan, Right Side (material-thickness locked),
-'     and Shaded Metal Isometric views
+'   - Blank overall dims, edge-to-bend dims, and center-to-center
+'     bend web spacing (suppressing redundant full-length dims)
+'   - Folded Front, Plan, 2x Enlarged Right Side (material-thickness
+'     locked), and Shaded Metal Isometric views
+'   - Clean title block metadata (Part Number without .ipt + Description)
 '   - Crisp 0.18 mm / 0.13 mm line weights + DWG & PDF export
 ' ============================================================
 
@@ -39,18 +42,23 @@ Class BendDrawingConfig
     Public Shared ShowBendCenterlines As Boolean = True
     Public Shared AddFlatPatternBendNotes As Boolean = True             ' True = places native Bend Notes (Direction, Angle, Radius) above bend lines
     Public Shared OffsetFromBendLineMM As Double = 1.5                  ' Clearance above dashed bend centerline (mm)
-    Public Shared TargetFlatWidthMM As Double = 185.0
-    Public Shared TargetFlatHeightMM As Double = 55.0
+    Public Shared TargetFlatWidthMM As Double = 240.0                   ' Enlarged bounding box width on A3 sheet
+    Public Shared TargetFlatHeightMM As Double = 70.0                   ' Enlarged bounding box height on A3 sheet
+    Public Shared SideViewScaleMultiplier As Double = 2.0               ' 2x enlarged cross-section profile so thickness & flange dims never collide
 
     ' --- Flat Pattern Dimension Toggles & Offsets (mm on sheet) ---
     Public Shared AddOverallBlankDimensions As Boolean = True
     Public Shared AddBendDistances As Boolean = True                    ' Short arrows: outer edge to bend line
-    Public Shared AddBendLengths As Boolean = True                      ' Long arrows: length of bend line
+    Public Shared AddBendToBendSpacing As Boolean = True                ' Center-to-center web distance between parallel bend lines
+    Public Shared AddBendLengths As Boolean = True                      ' Long arrows: length of bend line (auto-skipped when equal to full blank length)
     Public Shared DimOffsetStepMM As Double = 7.0
 
     ' --- Side-View Cross-Section Dimension Toggles ---
     Public Shared AddSideViewDimensions As Boolean = True
     Public Shared SideViewDimOffsetMM As Double = 6.5
+
+    ' --- Title Block iProperty Cleanup ---
+    Public Shared CleanTitleBlockProperties As Boolean = True           ' Strips .ipt from Drawing Number and copies part Description to Title
 End Class
 
 
@@ -301,7 +309,7 @@ Function GenerateSingleBendDrawing( _
         CurrentStep = "3A. AddBaseView (FlatView)"
         Dim FlatOptions As Inventor.NameValueMap = ThisApplication.TransientObjects.CreateNameValueMap()
         FlatOptions.Add("SheetMetalFoldedModel", False)
-        Dim PtFlat As Inventor.Point2d = TG.CreatePoint2d(12.0, 23.5)
+        Dim PtFlat As Inventor.Point2d = TG.CreatePoint2d(13.0, 23.5)
         Dim FlatView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
             PartDoc, PtFlat, ViewScale, _
             Inventor.ViewOrientationTypeEnum.kDefaultViewOrientation, _
@@ -316,7 +324,7 @@ Function GenerateSingleBendDrawing( _
         CurrentStep = "3B. AddBaseView (FrontView)"
         Dim FoldedOptions As Inventor.NameValueMap = ThisApplication.TransientObjects.CreateNameValueMap()
         FoldedOptions.Add("SheetMetalFoldedModel", True)
-        Dim PtFront As Inventor.Point2d = TG.CreatePoint2d(12.0, 14.5)
+        Dim PtFront As Inventor.Point2d = TG.CreatePoint2d(13.0, 14.5)
         Dim FrontView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
             PartDoc, PtFront, ViewScale, _
             Inventor.ViewOrientationTypeEnum.kFrontViewOrientation, _
@@ -329,15 +337,22 @@ Function GenerateSingleBendDrawing( _
 
         ' 3C. Bottom-Left: Folded Bottom Projected View
         CurrentStep = "3C. AddProjectedView (BottomView)"
-        Dim PtBottom As Inventor.Point2d = TG.CreatePoint2d(12.0, 6.5)
+        Dim PtBottom As Inventor.Point2d = TG.CreatePoint2d(13.0, 6.5)
         Dim BottomView As Inventor.DrawingView = Sheet.DrawingViews.AddProjectedView( _
             FrontView, PtBottom, Inventor.DrawingViewStyleEnum.kFromBaseDrawingViewStyle)
 
-        ' 3D. Middle-Right: Folded Right Side Projected View
-        CurrentStep = "3D. AddProjectedView (RightView)"
+        ' 3D. Middle-Right: Enlarged Folded Right Side View (2x scale so profile & thickness dims are clear)
+        CurrentStep = "3D. AddBaseView (Enlarged RightView)"
+        Dim SideScale As Double = Math.Min(ViewScale * BendDrawingConfig.SideViewScaleMultiplier, 2.0)
         Dim PtRight As Inventor.Point2d = TG.CreatePoint2d(31.5, 14.5)
-        Dim RightView As Inventor.DrawingView = Sheet.DrawingViews.AddProjectedView( _
-            FrontView, PtRight, Inventor.DrawingViewStyleEnum.kFromBaseDrawingViewStyle)
+        Dim RightView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
+            PartDoc, PtRight, SideScale, _
+            Inventor.ViewOrientationTypeEnum.kRightViewOrientation, _
+            Inventor.DrawingViewStyleEnum.kHiddenLineRemovedDrawingViewStyle, _
+            "", Nothing, FoldedOptions)
+
+        AlignRightSideViewToFront(FrontView, RightView)
+        DrawDoc.Update2(True)
 
         ' 3E. Top-Right: Folded Isometric View (Shaded Metal Appearance)
         CurrentStep = "3E. AddBaseView (IsoView)"
@@ -365,7 +380,7 @@ Function GenerateSingleBendDrawing( _
             Next
         End If
 
-        ' 5. Add Flat Pattern blank & bend dimensions
+        ' 5. Add Flat Pattern blank, edge-to-bend, and bend-to-bend web dimensions
         CurrentStep = "5. AddFlatPatternDimensions"
         AddFlatPatternDimensions(DrawDoc, Sheet, FlatView)
 
@@ -376,8 +391,14 @@ Function GenerateSingleBendDrawing( _
             AddRightSideViewDimensions(PartDoc, DrawDoc, Sheet, RightView)
         End If
 
+        ' 6B. Clean up Title Block iProperties (remove .ipt from Drawing Number & populate Description)
+        If BendDrawingConfig.CleanTitleBlockProperties Then
+            CurrentStep = "6B. CleanTitleBlockProperties"
+            PopulateCleanTitleBlockProperties(PartDoc, DrawDoc)
+        End If
+
         ' Enforce crisp thin line weights across active layers (in cm: 0.018 cm = 0.18 mm)
-        CurrentStep = "6B. LayerLineWeights"
+        CurrentStep = "6C. LayerLineWeights"
         For Each Lyr As Inventor.Layer In DrawDoc.StylesManager.Layers
             If Lyr.Name.IndexOf("Visible", StringComparison.OrdinalIgnoreCase) >= 0 AndAlso _
                Lyr.Name.IndexOf("Narrow", StringComparison.OrdinalIgnoreCase) < 0 Then
@@ -439,6 +460,79 @@ Function GetOrCreateOutputFolder(BaseFolder As String) As String
     End If
     Return TargetFolder
 End Function
+
+
+' ============================================================
+' HELPER 8: CLEAN TITLE BLOCK IPROPERTIES (STRIP .IPT EXTENSION)
+' ============================================================
+Sub PopulateCleanTitleBlockProperties(PartDoc As Inventor.PartDocument, DrawDoc As Inventor.DrawingDocument)
+    Try
+        Dim CleanPartNum As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
+        Dim PartDesc As String = ""
+
+        Try
+            Dim PartDesignSet As Inventor.PropertySet = PartDoc.PropertySets.Item("Design Tracking Properties")
+            Dim RawPN As String = PartDesignSet.Item("Part Number").Value.ToString().Trim()
+            If Not String.IsNullOrWhiteSpace(RawPN) Then
+                If RawPN.EndsWith(".ipt", StringComparison.OrdinalIgnoreCase) Then
+                    RawPN = RawPN.Substring(0, RawPN.Length - 4)
+                End If
+                CleanPartNum = RawPN
+            End If
+            PartDesc = PartDesignSet.Item("Description").Value.ToString().Trim()
+        Catch
+        End Try
+
+        Dim DrawDesignSet As Inventor.PropertySet = DrawDoc.PropertySets.Item("Design Tracking Properties")
+        DrawDesignSet.Item("Part Number").Value = CleanPartNum
+
+        If Not String.IsNullOrWhiteSpace(PartDesc) Then
+            DrawDesignSet.Item("Description").Value = PartDesc
+            Try
+                DrawDoc.PropertySets.Item("Inventor Summary Information").Item("Title").Value = PartDesc
+            Catch
+            End Try
+        End If
+    Catch
+    End Try
+End Sub
+
+
+' ============================================================
+' HELPER 7: ALIGN ENLARGED SIDE VIEW CAMERA TO FRONT VIEW
+' ============================================================
+Sub AlignRightSideViewToFront(FrontView As Inventor.DrawingView, RightView As Inventor.DrawingView)
+    Try
+        Dim TG As Inventor.TransientGeometry = ThisApplication.TransientGeometry
+        Dim FCam As Inventor.Camera = FrontView.Camera
+        Dim RCam As Inventor.Camera = RightView.Camera
+
+        Dim TargetPt As Inventor.Point = FCam.Target
+        Dim EyeVec As Inventor.Vector = TG.CreateVector( _
+            FCam.Eye.X - TargetPt.X, _
+            FCam.Eye.Y - TargetPt.Y, _
+            FCam.Eye.Z - TargetPt.Z)
+        If EyeVec.Length < 0.0001 Then Exit Sub
+        EyeVec.Normalize()
+
+        Dim UpVec As Inventor.Vector = TG.CreateVector(FCam.UpVector.X, FCam.UpVector.Y, FCam.UpVector.Z)
+        UpVec.Normalize()
+
+        ' Right-hand orthogonal side direction looking from the right end of FrontView
+        Dim RightSideDir As Inventor.Vector = UpVec.CrossProduct(EyeVec)
+        If RightSideDir.Length < 0.0001 Then Exit Sub
+        RightSideDir.Normalize()
+
+        RCam.Target = TargetPt
+        RCam.Eye = TG.CreatePoint( _
+            TargetPt.X + (RightSideDir.X * 50.0), _
+            TargetPt.Y + (RightSideDir.Y * 50.0), _
+            TargetPt.Z + (RightSideDir.Z * 50.0))
+        RCam.UpVector = TG.CreateUnitVector(UpVec.X, UpVec.Y, UpVec.Z)
+        RCam.ApplyWithoutTransition()
+    Catch
+    End Try
+End Sub
 
 
 ' ============================================================
@@ -623,7 +717,7 @@ End Sub
 
 
 ' ============================================================
-' HELPER 5: FLAT PATTERN BLANK & BEND DIMENSIONS
+' HELPER 5: FLAT PATTERN BLANK, EDGE-TO-BEND & WEB DIMENSIONS
 ' ============================================================
 Sub AddFlatPatternDimensions( _
     DrawDoc As Inventor.DrawingDocument, _
@@ -677,6 +771,9 @@ Sub AddFlatPatternDimensions( _
             End If
         Next
 
+        Dim BlankWidthCM As Double = If(MaxX > MinX, MaxX - MinX, 0)
+        Dim BlankHeightCM As Double = If(MaxY > MinY, MaxY - MinY, 0)
+
         If BendDrawingConfig.AddOverallBlankDimensions Then
             If LeftmostCurve IsNot Nothing AndAlso RightmostCurve IsNot Nothing Then
                 Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftmostCurve)
@@ -698,6 +795,9 @@ Sub AddFlatPatternDimensions( _
         Dim TopOffsetCount As Integer = 1
         Dim BottomOffsetCount As Integer = 1
 
+        Dim HorizBends As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
+        Dim VertBends As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
+
         For Each BendCurve As Inventor.DrawingCurve In BendCurves
             Dim BDx As Double = Math.Abs(BendCurve.EndPoint.X - BendCurve.StartPoint.X)
             Dim BDy As Double = Math.Abs(BendCurve.EndPoint.Y - BendCurve.StartPoint.Y)
@@ -706,6 +806,8 @@ Sub AddFlatPatternDimensions( _
             Dim BendIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BendCurve)
 
             If BDx >= BDy Then
+                HorizBends.Add(BendCurve)
+
                 If BendDrawingConfig.AddBendDistances Then
                     Dim DistToTop As Double = Math.Abs(MaxY - BMidY)
                     Dim DistToBottom As Double = Math.Abs(BMidY - MinY)
@@ -715,17 +817,16 @@ Sub AddFlatPatternDimensions( _
                         Dim DimX As Double = ViewRight + (StepCM * RightOffsetCount)
                         Dim DimY As Double = (MaxY + BMidY) / 2.0
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), TopIntent, BendIntent, Inventor.DimensionTypeEnum.kVerticalDimensionType)
-                        RightOffsetCount += 1
                     ElseIf BottommostCurve IsNot Nothing Then
                         Dim BotIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottommostCurve)
                         Dim DimX As Double = ViewRight + (StepCM * RightOffsetCount)
                         Dim DimY As Double = (BMidY + MinY) / 2.0
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), BotIntent, BendIntent, Inventor.DimensionTypeEnum.kVerticalDimensionType)
-                        RightOffsetCount += 1
                     End If
                 End If
 
-                If BendDrawingConfig.AddBendLengths Then
+                ' Only add bend length dimension if it differs from overall blank width (avoids redundant 750/750 clutter)
+                If BendDrawingConfig.AddBendLengths AndAlso Math.Abs(BDx - BlankWidthCM) > 0.05 Then
                     Dim IsUpperHalf As Boolean = (BMidY >= ViewMidY)
                     Dim TextY As Double = If(IsUpperHalf, ViewTop + (StepCM * 0.75 * TopOffsetCount), ViewBottom - (StepCM * 0.85 * BottomOffsetCount))
                     GenDims.AddLinear(TG.CreatePoint2d(BMidX, TextY), BendIntent, , Inventor.DimensionTypeEnum.kHorizontalDimensionType)
@@ -733,6 +834,8 @@ Sub AddFlatPatternDimensions( _
                 End If
 
             Else
+                VertBends.Add(BendCurve)
+
                 If BendDrawingConfig.AddBendDistances Then
                     Dim DistToLeft As Double = Math.Abs(BMidX - MinX)
                     Dim DistToRight As Double = Math.Abs(MaxX - BMidX)
@@ -742,17 +845,16 @@ Sub AddFlatPatternDimensions( _
                         Dim DimX As Double = (MinX + BMidX) / 2.0
                         Dim DimY As Double = ViewBottom - (StepCM * BottomOffsetCount)
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), LeftIntent, BendIntent, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
-                        BottomOffsetCount += 1
                     ElseIf RightmostCurve IsNot Nothing Then
                         Dim RightIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightmostCurve)
                         Dim DimX As Double = (BMidX + MaxX) / 2.0
                         Dim DimY As Double = ViewBottom - (StepCM * BottomOffsetCount)
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), RightIntent, BendIntent, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
-                        BottomOffsetCount += 1
                     End If
                 End If
 
-                If BendDrawingConfig.AddBendLengths Then
+                ' Only add bend length dimension if it differs from overall blank height
+                If BendDrawingConfig.AddBendLengths AndAlso Math.Abs(BDy - BlankHeightCM) > 0.05 Then
                     Dim IsLeftHalf As Boolean = (BMidX <= ViewMidX)
                     Dim TextX As Double = If(IsLeftHalf, ViewLeft - (StepCM * 0.75 * LeftOffsetCount), ViewRight + (StepCM * 0.85 * RightOffsetCount))
                     GenDims.AddLinear(TG.CreatePoint2d(TextX, BMidY), BendIntent, , Inventor.DimensionTypeEnum.kVerticalDimensionType)
@@ -760,6 +862,37 @@ Sub AddFlatPatternDimensions( _
                 End If
             End If
         Next
+
+        ' Add center-to-center web spacing between adjacent parallel bend lines (e.g., U-channel web width)
+        If BendDrawingConfig.AddBendToBendSpacing Then
+            If HorizBends.Count >= 2 Then
+                HorizBends.Sort(Function(a, b) ((b.StartPoint.Y + b.EndPoint.Y) / 2.0).CompareTo((a.StartPoint.Y + a.EndPoint.Y) / 2.0))
+                For k As Integer = 0 To HorizBends.Count - 2
+                    Dim Y1 As Double = (HorizBends(k).StartPoint.Y + HorizBends(k).EndPoint.Y) / 2.0
+                    Dim Y2 As Double = (HorizBends(k + 1).StartPoint.Y + HorizBends(k + 1).EndPoint.Y) / 2.0
+                    If Math.Abs(Y1 - Y2) > 0.05 Then
+                        Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(HorizBends(k))
+                        Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(HorizBends(k + 1))
+                        Dim WebDimX As Double = ViewRight + (StepCM * 2.1)
+                        GenDims.AddLinear(TG.CreatePoint2d(WebDimX, (Y1 + Y2) / 2.0), Int1, Int2, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+                    End If
+                Next
+            End If
+
+            If VertBends.Count >= 2 Then
+                VertBends.Sort(Function(a, b) ((a.StartPoint.X + a.EndPoint.X) / 2.0).CompareTo((b.StartPoint.X + b.EndPoint.X) / 2.0))
+                For k As Integer = 0 To VertBends.Count - 2
+                    Dim X1 As Double = (VertBends(k).StartPoint.X + VertBends(k).EndPoint.X) / 2.0
+                    Dim X2 As Double = (VertBends(k + 1).StartPoint.X + VertBends(k + 1).EndPoint.X) / 2.0
+                    If Math.Abs(X1 - X2) > 0.05 Then
+                        Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(VertBends(k))
+                        Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(VertBends(k + 1))
+                        Dim WebDimY As Double = ViewBottom - (StepCM * 2.1)
+                        GenDims.AddLinear(TG.CreatePoint2d((X1 + X2) / 2.0, WebDimY), Int1, Int2, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+                    End If
+                Next
+            End If
+        End If
     Catch
     End Try
 End Sub
