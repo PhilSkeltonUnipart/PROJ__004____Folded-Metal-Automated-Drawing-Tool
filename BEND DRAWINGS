@@ -1,24 +1,46 @@
 Option Explicit On
+
+AddReference "System.Windows.Forms"
+AddReference "System.Drawing"
+
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.5.0
+' V0.6.0
 '
 ' Generates 5-view A3 bend drawings with:
+'   - Startup iProperty dialog to batch-populate standard and
+'     custom iProperties across all processed parts & drawings
 '   - Enlarged Flat Pattern view with native inline Bend Notes
 '     (Direction, Angle & Inner Radius) above each bend line
 '   - Blank overall dims, edge-to-bend dims, and center-to-center
 '     bend web spacing (suppressing redundant full-length dims)
 '   - Folded Front, Plan, 2x Enlarged Right Side (material-thickness
 '     locked), and Shaded Metal Isometric views
-'   - Clean title block metadata (Part Number without .ipt + Description)
 '   - Crisp 0.18 mm / 0.13 mm line weights + DWG & PDF export
 ' ============================================================
 
 
-Class BendDrawingConfig
+Public Class BendDrawingConfig
     ' --- Template Path ---
     Public Shared TemplatePath As String = "C:\Users\Public\Documents\Autodesk\Inventor 2025\Templates\en-US\UCT Folded\UCT-A3-Folded.dwg"
+
+    ' --- Startup iProperty Pop-Up Settings ---
+    Public Shared ShowStartupPropertyDialog As Boolean = True           ' True = shows pop-up at start to populate part & drawing iProperties
+    Public Shared CustomProp_Client As String = "Client"
+    Public Shared CustomProp_Material As String = "Material"
+    Public Shared CustomProp_ProjectName As String = "Project Name"
+    Public Shared CustomProp_ProjectNumber As String = "Project Number"
+    Public Shared CustomProp_ExtraField As String = "Finish"            ' Additional custom iProperty field (rename as needed, e.g., "Finish" or "Batch")
+
+    ' --- Drawing Types & Auto-Title Templates ({PN} = Project Number, {PNAME} = Project Name, {CLIENT} = Client) ---
+    Public Shared DrawingTypeTemplates As New System.Collections.Generic.Dictionary(Of String, String) From {
+        {"Sheet Metal / Bend Pack", "SHEET METAL BEND PACK - {PNAME}"},
+        {"Laser Cutting & Folding", "LASER CUTTING & FOLDING - {PNAME}"},
+        {"Fabrication / Weldment", "FABRICATION DETAIL - {PNAME}"},
+        {"General Arrangement (GA)", "GENERAL ARRANGEMENT - {PNAME}"},
+        {"Custom Title (Manual Entry)", ""}
+    }
 
     ' --- Accepted Part Naming Conventions ('0' = digit, 'X' = letter) ---
     Public Shared AllowedPartPatterns As String() = { _
@@ -58,7 +80,24 @@ Class BendDrawingConfig
     Public Shared SideViewDimOffsetMM As Double = 6.5
 
     ' --- Title Block iProperty Cleanup ---
-    Public Shared CleanTitleBlockProperties As Boolean = True           ' Strips .ipt from Drawing Number and copies part Description to Title
+    Public Shared CleanTitleBlockProperties As Boolean = True           ' Strips .ipt from Drawing Number and syncs Title/Project/Client
+End Class
+
+
+' ============================================================
+' DATA CONTAINER FOR POP-UP iPROPERTY VALUES (PUBLIC FOR THISRULE)
+' ============================================================
+Public Class BatchPropertyValues
+    Public ApplyProperties As Boolean = False
+    Public Client As String = ""
+    Public ProjectNumber As String = ""
+    Public ProjectName As String = ""
+    Public Material As String = ""
+    Public Revision As String = ""
+    Public DrawnBy As String = ""
+    Public Title As String = ""
+    Public ExtraCustomName As String = ""
+    Public ExtraCustomValue As String = ""
 End Class
 
 
@@ -77,16 +116,145 @@ Sub Main()
         Exit Sub
     End If
 
+    ' Prompt user for standard & custom iProperties to apply across processed parts & drawings
+    Dim PropValues As New BatchPropertyValues()
+    If BendDrawingConfig.ShowStartupPropertyDialog Then
+        If Not PromptForBatchProperties(ActiveDoc, PropValues) Then
+            Exit Sub ' User clicked Cancel
+        End If
+    End If
+
     Select Case ActiveDoc.DocumentType
         Case Inventor.DocumentTypeEnum.kPartDocumentObject
-            RunSinglePartMode(CType(ActiveDoc, Inventor.PartDocument))
+            RunSinglePartMode(CType(ActiveDoc, Inventor.PartDocument), PropValues)
 
         Case Inventor.DocumentTypeEnum.kAssemblyDocumentObject
-            RunBatchAssemblyMode(CType(ActiveDoc, Inventor.AssemblyDocument))
+            RunBatchAssemblyMode(CType(ActiveDoc, Inventor.AssemblyDocument), PropValues)
 
         Case Else
             System.Windows.Forms.MessageBox.Show("Please run this rule from a Sheet Metal Part (.ipt) or Assembly (.iam).", "Bend Drawing Generator")
     End Select
+End Sub
+
+
+' ============================================================
+' STARTUP POP-UP PROMPT & iPROPERTY SYNC HELPERS
+' ============================================================
+Function PromptForBatchProperties(SeedDoc As Inventor.Document, ByRef OutProps As BatchPropertyValues) As Boolean
+    Dim initClient As String = ReadCustomProp(SeedDoc, BendDrawingConfig.CustomProp_Client)
+    If String.IsNullOrWhiteSpace(initClient) Then initClient = ReadDesignProp(SeedDoc, "Authority")
+
+    Dim initProjNum As String = ReadCustomProp(SeedDoc, BendDrawingConfig.CustomProp_ProjectNumber)
+    If String.IsNullOrWhiteSpace(initProjNum) Then initProjNum = ReadSummaryProp(SeedDoc, "Subject")
+
+    Dim initProjName As String = ReadCustomProp(SeedDoc, BendDrawingConfig.CustomProp_ProjectName)
+    If String.IsNullOrWhiteSpace(initProjName) Then initProjName = ReadDesignProp(SeedDoc, "Project")
+
+    Dim initMaterial As String = ReadCustomProp(SeedDoc, BendDrawingConfig.CustomProp_Material)
+    Dim initRevision As String = ReadSummaryProp(SeedDoc, "Revision Number")
+    Dim initDrawnBy As String = ReadSummaryProp(SeedDoc, "Author")
+    If String.IsNullOrWhiteSpace(initDrawnBy) Then initDrawnBy = ThisApplication.UserName
+
+    Dim initTitle As String = ReadSummaryProp(SeedDoc, "Title")
+    Dim initExtraVal As String = ReadCustomProp(SeedDoc, BendDrawingConfig.CustomProp_ExtraField)
+
+    Dim dlg As New BendPackPropertyForm( _
+        initClient, initProjNum, initProjName, initMaterial, initRevision, initDrawnBy, initTitle, _
+        BendDrawingConfig.CustomProp_ExtraField, initExtraVal)
+
+    Dim res As System.Windows.Forms.DialogResult = dlg.ShowDialog()
+    If res <> System.Windows.Forms.DialogResult.OK Then
+        dlg.Dispose()
+        Return False
+    End If
+
+    OutProps.ApplyProperties = True
+    OutProps.Client = dlg.ClientValue
+    OutProps.ProjectNumber = dlg.ProjectNumberValue
+    OutProps.ProjectName = dlg.ProjectNameValue
+    OutProps.Material = dlg.MaterialValue
+    OutProps.Revision = dlg.RevisionValue
+    OutProps.DrawnBy = dlg.DrawnByValue
+    OutProps.Title = dlg.TitleValue
+    OutProps.ExtraCustomName = dlg.ExtraCustomNameValue
+    OutProps.ExtraCustomValue = dlg.ExtraCustomValue
+    dlg.Dispose()
+    Return True
+End Function
+
+Sub ApplyBatchPropertiesToDocument(TargetDoc As Inventor.Document, Props As BatchPropertyValues)
+    If TargetDoc Is Nothing OrElse Props Is Nothing OrElse Not Props.ApplyProperties Then Exit Sub
+    If Not TargetDoc.IsModifiable Then Exit Sub
+
+    ' 1. Standard Summary Information
+    If Not String.IsNullOrWhiteSpace(Props.Title) Then WriteSummaryProp(TargetDoc, "Title", Props.Title)
+    If Not String.IsNullOrWhiteSpace(Props.Revision) Then WriteSummaryProp(TargetDoc, "Revision Number", Props.Revision)
+    If Not String.IsNullOrWhiteSpace(Props.DrawnBy) Then WriteSummaryProp(TargetDoc, "Author", Props.DrawnBy)
+    If Not String.IsNullOrWhiteSpace(Props.ProjectNumber) Then WriteSummaryProp(TargetDoc, "Subject", Props.ProjectNumber)
+
+    ' 2. Standard Design Tracking Properties
+    If Not String.IsNullOrWhiteSpace(Props.ProjectName) Then WriteDesignProp(TargetDoc, "Project", Props.ProjectName)
+    If Not String.IsNullOrWhiteSpace(Props.Client) Then WriteDesignProp(TargetDoc, "Authority", Props.Client)
+    If Not String.IsNullOrWhiteSpace(Props.DrawnBy) Then WriteDesignProp(TargetDoc, "Designer", Props.DrawnBy)
+
+    ' 3. Custom iProperties (User Defined Properties - available for Drawing Tables & Title Blocks)
+    If Not String.IsNullOrWhiteSpace(Props.Client) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_Client, Props.Client)
+    If Not String.IsNullOrWhiteSpace(Props.Material) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_Material, Props.Material)
+    If Not String.IsNullOrWhiteSpace(Props.ProjectName) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_ProjectName, Props.ProjectName)
+    If Not String.IsNullOrWhiteSpace(Props.ProjectNumber) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_ProjectNumber, Props.ProjectNumber)
+
+    If Not String.IsNullOrWhiteSpace(Props.ExtraCustomName) AndAlso Not String.IsNullOrWhiteSpace(Props.ExtraCustomValue) Then
+        WriteCustomProp(TargetDoc, Props.ExtraCustomName, Props.ExtraCustomValue)
+    End If
+End Sub
+
+Function ReadSummaryProp(Doc As Inventor.Document, PropName As String) As String
+    Try
+        Return CStr(Doc.PropertySets.Item("Inventor Summary Information").Item(PropName).Value)
+    Catch
+        Return ""
+    End Try
+End Function
+
+Sub WriteSummaryProp(Doc As Inventor.Document, PropName As String, Val As String)
+    Try
+        Doc.PropertySets.Item("Inventor Summary Information").Item(PropName).Value = Val
+    Catch
+    End Try
+End Sub
+
+Function ReadDesignProp(Doc As Inventor.Document, PropName As String) As String
+    Try
+        Return CStr(Doc.PropertySets.Item("Design Tracking Properties").Item(PropName).Value)
+    Catch
+        Return ""
+    End Try
+End Function
+
+Sub WriteDesignProp(Doc As Inventor.Document, PropName As String, Val As String)
+    Try
+        Doc.PropertySets.Item("Design Tracking Properties").Item(PropName).Value = Val
+    Catch
+    End Try
+End Sub
+
+Function ReadCustomProp(Doc As Inventor.Document, PropName As String) As String
+    If String.IsNullOrWhiteSpace(PropName) Then Return ""
+    Try
+        Return CStr(Doc.PropertySets.Item("Inventor User Defined Properties").Item(PropName).Value)
+    Catch
+        Return ""
+    End Try
+End Function
+
+Sub WriteCustomProp(Doc As Inventor.Document, PropName As String, Val As String)
+    If String.IsNullOrWhiteSpace(PropName) Then Exit Sub
+    Dim customSet As Inventor.PropertySet = Doc.PropertySets.Item("Inventor User Defined Properties")
+    Try
+        customSet.Item(PropName).Value = Val
+    Catch
+        customSet.Add(Val, PropName)
+    End Try
 End Sub
 
 
@@ -127,7 +295,7 @@ End Function
 ' ============================================================
 ' MODE 1: SINGLE SHEET METAL PART (.IPT)
 ' ============================================================
-Sub RunSinglePartMode(PartDoc As Inventor.PartDocument)
+Sub RunSinglePartMode(PartDoc As Inventor.PartDocument, PropValues As BatchPropertyValues)
     If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then
         System.Windows.Forms.MessageBox.Show("The active part is not a Sheet Metal component.", "Bend Drawing Generator")
         Exit Sub
@@ -152,7 +320,7 @@ Sub RunSinglePartMode(PartDoc As Inventor.PartDocument)
     Dim SavedDwgPath As String = ""
     Dim SavedPdfPath As String = ""
 
-    If GenerateSingleBendDrawing(PartDoc, OutputFolder, False, SavedDwgPath, SavedPdfPath, ErrorMsg) Then
+    If GenerateSingleBendDrawing(PartDoc, PropValues, OutputFolder, False, SavedDwgPath, SavedPdfPath, ErrorMsg) Then
         Dim Msg As String = "Bend drawing generated successfully."
         If Not String.IsNullOrWhiteSpace(SavedDwgPath) Then Msg &= vbCrLf & "• DWG: " & System.IO.Path.GetFileName(SavedDwgPath)
         If Not String.IsNullOrWhiteSpace(SavedPdfPath) Then Msg &= vbCrLf & "• PDF: " & System.IO.Path.GetFileName(SavedPdfPath)
@@ -166,7 +334,7 @@ End Sub
 ' ============================================================
 ' MODE 2: BATCH ASSEMBLY BEND PACK (.IAM)
 ' ============================================================
-Sub RunBatchAssemblyMode(AssemblyDoc As Inventor.AssemblyDocument)
+Sub RunBatchAssemblyMode(AssemblyDoc As Inventor.AssemblyDocument, PropValues As BatchPropertyValues)
     If String.IsNullOrWhiteSpace(AssemblyDoc.FullFileName) Then
         System.Windows.Forms.MessageBox.Show("Please save the assembly file before generating a batch bend pack.", "Bend Drawing Generator")
         Exit Sub
@@ -185,18 +353,17 @@ Sub RunBatchAssemblyMode(AssemblyDoc As Inventor.AssemblyDocument)
         Exit Sub
     End If
 
-    Dim PromptMsg As String = "Found " & SheetMetalDocs.Count & " eligible Sheet Metal part(s)."
-    If SkippedByNameCount > 0 Then
-        PromptMsg &= vbCrLf & "(" & SkippedByNameCount & " unmatched filename(s) ignored.)"
+    ' Sync entered iProperties to the top-level assembly as well
+    If PropValues IsNot Nothing AndAlso PropValues.ApplyProperties Then
+        Dim tx As Inventor.Transaction = Nothing
+        Try
+            tx = ThisApplication.TransactionManager.StartTransaction(AssemblyDoc, "Sync Assembly Bend Pack iProperties")
+            ApplyBatchPropertiesToDocument(AssemblyDoc, PropValues)
+            tx.End()
+        Catch
+            If tx IsNot Nothing Then Try : tx.Abort() : Catch : End Try
+        End Try
     End If
-    PromptMsg &= vbCrLf & vbCrLf & "Generate A3 bend drawings (DWG + PDF) for all of them now?"
-
-    Dim ConfirmResult = System.Windows.Forms.MessageBox.Show( _
-        PromptMsg, _
-        "Batch Bend Pack Generator", _
-        System.Windows.Forms.MessageBoxButtons.YesNo, _
-        System.Windows.Forms.MessageBoxIcon.Question)
-    If ConfirmResult <> System.Windows.Forms.DialogResult.Yes Then Exit Sub
 
     Dim OutputFolder As String = GetOrCreateOutputFolder(System.IO.Path.GetDirectoryName(AssemblyDoc.FullFileName))
     Dim SuccessCount As Integer = 0
@@ -207,7 +374,7 @@ Sub RunBatchAssemblyMode(AssemblyDoc As Inventor.AssemblyDocument)
         Dim PartFileName As String = System.IO.Path.GetFileName(PartDoc.FullFileName)
         Dim DwgOut As String = "", PdfOut As String = "", ErrOut As String = ""
 
-        If GenerateSingleBendDrawing(PartDoc, OutputFolder, BendDrawingConfig.CloseDrawingsInBatchMode, DwgOut, PdfOut, ErrOut) Then
+        If GenerateSingleBendDrawing(PartDoc, PropValues, OutputFolder, BendDrawingConfig.CloseDrawingsInBatchMode, DwgOut, PdfOut, ErrOut) Then
             SuccessCount += 1
         Else
             FailedList.Add(PartFileName & " (" & ErrOut & ")")
@@ -218,6 +385,10 @@ Sub RunBatchAssemblyMode(AssemblyDoc As Inventor.AssemblyDocument)
         "Batch Bend Pack Complete!" & vbCrLf & vbCrLf & _
         "• Generated: " & SuccessCount & " of " & SheetMetalDocs.Count & " part(s)" & vbCrLf & _
         "• Output Folder: " & OutputFolder
+
+    If SkippedByNameCount > 0 Then
+        Summary &= vbCrLf & "• Unmatched filenames skipped: " & SkippedByNameCount
+    End If
 
     If FailedList.Count > 0 Then
         Summary &= vbCrLf & vbCrLf & "Skipped / Failed:" & vbCrLf & "• " & String.Join(vbCrLf & "• ", FailedList)
@@ -268,6 +439,7 @@ End Sub
 ' ============================================================
 Function GenerateSingleBendDrawing( _
     PartDoc As Inventor.PartDocument, _
+    PropValues As BatchPropertyValues, _
     OutputFolder As String, _
     CloseAfterSave As Boolean, _
     ByRef OutDwgPath As String, _
@@ -278,6 +450,19 @@ Function GenerateSingleBendDrawing( _
     Dim CurrentStep As String = "Init"
 
     Try
+        ' 0. Apply standard & custom iProperties to the sheet-metal part before generating its drawing
+        If PropValues IsNot Nothing AndAlso PropValues.ApplyProperties Then
+            CurrentStep = "0. ApplyBatchPropertiesToPart"
+            Dim PartTx As Inventor.Transaction = Nothing
+            Try
+                PartTx = ThisApplication.TransactionManager.StartTransaction(PartDoc, "Sync Part Bend Pack iProperties")
+                ApplyBatchPropertiesToDocument(PartDoc, PropValues)
+                PartTx.End()
+            Catch
+                If PartTx IsNot Nothing Then Try : PartTx.Abort() : Catch : End Try
+            End Try
+        End If
+
         ' 1. Orient Flat Pattern so majority of bends are UP
         CurrentStep = "1. OrientFlatPatternMajorityUp"
         OrientFlatPatternMajorityUp(PartDoc)
@@ -391,9 +576,12 @@ Function GenerateSingleBendDrawing( _
             AddRightSideViewDimensions(PartDoc, DrawDoc, Sheet, RightView)
         End If
 
-        ' 6B. Clean up Title Block iProperties (remove .ipt from Drawing Number & populate Description)
+        ' 6B. Sync & Clean Title Block iProperties on the Drawing Document
+        CurrentStep = "6B. PopulateTitleBlockProperties"
+        If PropValues IsNot Nothing AndAlso PropValues.ApplyProperties Then
+            ApplyBatchPropertiesToDocument(DrawDoc, PropValues)
+        End If
         If BendDrawingConfig.CleanTitleBlockProperties Then
-            CurrentStep = "6B. CleanTitleBlockProperties"
             PopulateCleanTitleBlockProperties(PartDoc, DrawDoc)
         End If
 
@@ -488,10 +676,10 @@ Sub PopulateCleanTitleBlockProperties(PartDoc As Inventor.PartDocument, DrawDoc 
 
         If Not String.IsNullOrWhiteSpace(PartDesc) Then
             DrawDesignSet.Item("Description").Value = PartDesc
-            Try
-                DrawDoc.PropertySets.Item("Inventor Summary Information").Item("Title").Value = PartDesc
-            Catch
-            End Try
+            Dim ExistingTitle As String = ReadSummaryProp(DrawDoc, "Title")
+            If String.IsNullOrWhiteSpace(ExistingTitle) Then
+                WriteSummaryProp(DrawDoc, "Title", PartDesc)
+            End If
         End If
     Catch
     End Try
@@ -518,7 +706,6 @@ Sub AlignRightSideViewToFront(FrontView As Inventor.DrawingView, RightView As In
         Dim UpVec As Inventor.Vector = TG.CreateVector(FCam.UpVector.X, FCam.UpVector.Y, FCam.UpVector.Z)
         UpVec.Normalize()
 
-        ' Right-hand orthogonal side direction looking from the right end of FrontView
         Dim RightSideDir As Inventor.Vector = UpVec.CrossProduct(EyeVec)
         If RightSideDir.Length < 0.0001 Then Exit Sub
         RightSideDir.Normalize()
@@ -825,7 +1012,6 @@ Sub AddFlatPatternDimensions( _
                     End If
                 End If
 
-                ' Only add bend length dimension if it differs from overall blank width (avoids redundant 750/750 clutter)
                 If BendDrawingConfig.AddBendLengths AndAlso Math.Abs(BDx - BlankWidthCM) > 0.05 Then
                     Dim IsUpperHalf As Boolean = (BMidY >= ViewMidY)
                     Dim TextY As Double = If(IsUpperHalf, ViewTop + (StepCM * 0.75 * TopOffsetCount), ViewBottom - (StepCM * 0.85 * BottomOffsetCount))
@@ -853,7 +1039,6 @@ Sub AddFlatPatternDimensions( _
                     End If
                 End If
 
-                ' Only add bend length dimension if it differs from overall blank height
                 If BendDrawingConfig.AddBendLengths AndAlso Math.Abs(BDy - BlankHeightCM) > 0.05 Then
                     Dim IsLeftHalf As Boolean = (BMidX <= ViewMidX)
                     Dim TextX As Double = If(IsLeftHalf, ViewLeft - (StepCM * 0.75 * LeftOffsetCount), ViewRight + (StepCM * 0.85 * RightOffsetCount))
@@ -863,7 +1048,6 @@ Sub AddFlatPatternDimensions( _
             End If
         Next
 
-        ' Add center-to-center web spacing between adjacent parallel bend lines (e.g., U-channel web width)
         If BendDrawingConfig.AddBendToBendSpacing Then
             If HorizBends.Count >= 2 Then
                 HorizBends.Sort(Function(a, b) ((b.StartPoint.Y + b.EndPoint.Y) / 2.0).CompareTo((a.StartPoint.Y + a.EndPoint.Y) / 2.0))
@@ -1071,7 +1255,6 @@ Sub NudgeNotePerpendicularToCurve(Note As Inventor.BendNote, Curve As Inventor.D
         Dim Nx As Double = -Dy / Len
         Dim Ny As Double = Dx / Len
 
-        ' Always push UP (+Y) for horizontal bend lines or LEFT (-X) for vertical bend lines
         If Math.Abs(Ny) >= Math.Abs(Nx) AndAlso Ny < 0 Then
             Nx = -Nx : Ny = -Ny
         ElseIf Math.Abs(Nx) > Math.Abs(Ny) AndAlso Nx > 0 Then
@@ -1083,3 +1266,254 @@ Sub NudgeNotePerpendicularToCurve(Note As Inventor.BendNote, Curve As Inventor.D
     Catch
     End Try
 End Sub
+
+
+' ============================================================
+' STARTUP WINDOWS FORM POP-UP (NATIVE ARTIFAKT ELEMENT STYLING)
+' ============================================================
+Public Class BendPackPropertyForm
+    Inherits System.Windows.Forms.Form
+
+    Private txtClient As System.Windows.Forms.TextBox
+    Private txtProjNum As System.Windows.Forms.TextBox
+    Private txtProjName As System.Windows.Forms.TextBox
+    Private cmbMaterial As System.Windows.Forms.ComboBox
+    Private txtRevision As System.Windows.Forms.TextBox
+    Private txtDrawnBy As System.Windows.Forms.TextBox
+    Private cmbDrawingType As System.Windows.Forms.ComboBox
+    Private txtTitle As System.Windows.Forms.TextBox
+    Private txtExtraName As System.Windows.Forms.TextBox
+    Private txtExtraVal As System.Windows.Forms.TextBox
+    Private btnRun As System.Windows.Forms.Button
+    Private btnCancel As System.Windows.Forms.Button
+    Private isManualTitleEdit As Boolean = False
+
+    Public ReadOnly Property ClientValue As String
+        Get
+            Return txtClient.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property ProjectNumberValue As String
+        Get
+            Return txtProjNum.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property ProjectNameValue As String
+        Get
+            Return txtProjName.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property MaterialValue As String
+        Get
+            Return cmbMaterial.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property RevisionValue As String
+        Get
+            Return txtRevision.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property DrawnByValue As String
+        Get
+            Return txtDrawnBy.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property TitleValue As String
+        Get
+            Return txtTitle.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property ExtraCustomNameValue As String
+        Get
+            Return txtExtraName.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property ExtraCustomValue As String
+        Get
+            Return txtExtraVal.Text.Trim()
+        End Get
+    End Property
+
+    Public Sub New( _
+        initClient As String, initProjNum As String, initProjName As String, _
+        initMaterial As String, initRevision As String, initDrawnBy As String, _
+        initTitle As String, initExtraName As String, initExtraVal As String)
+
+        Dim uiFont As New System.Drawing.Font("Artifakt Element", 9.25F, System.Drawing.FontStyle.Regular)
+        Dim boldFont As New System.Drawing.Font("Artifakt Element", 9.25F, System.Drawing.FontStyle.Bold)
+
+        Me.Text = "Bend Drawing Pack - Sync Part & Drawing iProperties"
+        Me.FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog
+        Me.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
+        Me.MaximizeBox = False
+        Me.MinimizeBox = False
+        Me.TopMost = True
+        Me.BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
+        Me.Font = uiFont
+        Me.ClientSize = New System.Drawing.Size(490, 415)
+
+        Dim lblX As Integer = 18
+        Dim ctrlX As Integer = 160
+        Dim ctrlW As Integer = 310
+        Dim y As Integer = 18
+        Dim rowStep As Integer = 36
+
+        ' 1. Client
+        Me.Controls.Add(MakeLabel("Client:", lblX, y + 3, boldFont))
+        txtClient = MakeTextBox(ctrlX, y, ctrlW, initClient)
+        Me.Controls.Add(txtClient)
+        y += rowStep
+
+        ' 2. Project Number
+        Me.Controls.Add(MakeLabel("Project Number:", lblX, y + 3, boldFont))
+        txtProjNum = MakeTextBox(ctrlX, y, ctrlW, initProjNum)
+        Me.Controls.Add(txtProjNum)
+        y += rowStep
+
+        ' 3. Project Name
+        Me.Controls.Add(MakeLabel("Project Name:", lblX, y + 3, boldFont))
+        txtProjName = MakeTextBox(ctrlX, y, ctrlW, initProjName)
+        Me.Controls.Add(txtProjName)
+        y += rowStep
+
+        ' 4. Material (Custom iProperty)
+        Me.Controls.Add(MakeLabel("Material (Custom):", lblX, y + 3, boldFont))
+        cmbMaterial = New System.Windows.Forms.ComboBox()
+        With cmbMaterial
+            .Location = New System.Drawing.Point(ctrlX, y)
+            .Size = New System.Drawing.Size(ctrlW, 24)
+            .DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDown
+            .Items.AddRange(New Object() { _
+                "Stainless Steel 304", _
+                "Stainless Steel 316", _
+                "Mild Steel S275", _
+                "Mild Steel CR4", _
+                "Aluminium 5083", _
+                "Aluminium 5251", _
+                "Galvanised Steel"})
+            .Text = initMaterial
+        End With
+        Me.Controls.Add(cmbMaterial)
+        y += rowStep
+
+        ' 5. Revision & Drawn By (Side by side)
+        Me.Controls.Add(MakeLabel("Revision / Drawn By:", lblX, y + 3, boldFont))
+        txtRevision = MakeTextBox(ctrlX, y, 75, initRevision)
+        txtDrawnBy = MakeTextBox(ctrlX + 85, y, ctrlW - 85, initDrawnBy)
+        Me.Controls.Add(txtRevision)
+        Me.Controls.Add(txtDrawnBy)
+        y += rowStep
+
+        ' 6. Drawing Type Selector
+        Me.Controls.Add(MakeLabel("Drawing Type:", lblX, y + 3, boldFont))
+        cmbDrawingType = New System.Windows.Forms.ComboBox()
+        With cmbDrawingType
+            .Location = New System.Drawing.Point(ctrlX, y)
+            .Size = New System.Drawing.Size(ctrlW, 24)
+            .DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList
+            For Each k As String In BendDrawingConfig.DrawingTypeTemplates.Keys
+                .Items.Add(k)
+            Next
+        End With
+        Me.Controls.Add(cmbDrawingType)
+        y += rowStep
+
+        ' 7. Dynamic Drawing Title
+        Me.Controls.Add(MakeLabel("Drawing Title:", lblX, y + 3, boldFont))
+        txtTitle = MakeTextBox(ctrlX, y, ctrlW, initTitle)
+        Me.Controls.Add(txtTitle)
+        y += rowStep
+
+        ' 8. Additional Custom iProperty (Name + Value)
+        Me.Controls.Add(MakeLabel("Custom Property:", lblX, y + 3, boldFont))
+        txtExtraName = MakeTextBox(ctrlX, y, 120, initExtraName)
+        txtExtraVal = MakeTextBox(ctrlX + 128, y, ctrlW - 128, initExtraVal)
+        Me.Controls.Add(txtExtraName)
+        Me.Controls.Add(txtExtraVal)
+        y += 48
+
+        ' Buttons
+        btnRun = New System.Windows.Forms.Button()
+        With btnRun
+            .Text = "Sync & Generate Drawings"
+            .FlatStyle = System.Windows.Forms.FlatStyle.System
+            .Size = New System.Drawing.Size(175, 32)
+            .Location = New System.Drawing.Point(ctrlX + ctrlW - 280, y)
+            .DialogResult = System.Windows.Forms.DialogResult.OK
+        End With
+
+        btnCancel = New System.Windows.Forms.Button()
+        With btnCancel
+            .Text = "Cancel"
+            .FlatStyle = System.Windows.Forms.FlatStyle.System
+            .Size = New System.Drawing.Size(95, 32)
+            .Location = New System.Drawing.Point(ctrlX + ctrlW - 95, y)
+            .DialogResult = System.Windows.Forms.DialogResult.Cancel
+        End With
+
+        Me.Controls.Add(btnRun)
+        Me.Controls.Add(btnCancel)
+        Me.AcceptButton = btnRun
+        Me.CancelButton = btnCancel
+
+        AddHandler cmbDrawingType.SelectedIndexChanged, AddressOf OnDrawingTypeOrTextChanged
+        AddHandler txtProjName.TextChanged, AddressOf OnDrawingTypeOrTextChanged
+        AddHandler txtProjNum.TextChanged, AddressOf OnDrawingTypeOrTextChanged
+        AddHandler txtClient.TextChanged, AddressOf OnDrawingTypeOrTextChanged
+        AddHandler txtTitle.KeyPress, Sub(s, e) isManualTitleEdit = True
+
+        If cmbDrawingType.Items.Count > 0 Then
+            cmbDrawingType.SelectedIndex = 0
+            If Not String.IsNullOrWhiteSpace(initTitle) Then
+                txtTitle.Text = initTitle
+                isManualTitleEdit = True
+            End If
+        End If
+    End Sub
+
+    Private Sub OnDrawingTypeOrTextChanged(sender As Object, e As System.EventArgs)
+        If sender Is cmbDrawingType Then
+            isManualTitleEdit = False
+        End If
+        If isManualTitleEdit Then Exit Sub
+
+        Dim selectedType As String = CStr(cmbDrawingType.SelectedItem)
+        If String.IsNullOrEmpty(selectedType) Then Exit Sub
+
+        Dim template As String = BendDrawingConfig.DrawingTypeTemplates(selectedType)
+        If String.IsNullOrEmpty(template) Then Exit Sub
+
+        Dim resolved As String = template _
+            .Replace("{PN}", txtProjNum.Text.Trim().ToUpper()) _
+            .Replace("{PNAME}", txtProjName.Text.Trim().ToUpper()) _
+            .Replace("{CLIENT}", txtClient.Text.Trim().ToUpper())
+
+        txtTitle.Text = resolved
+    End Sub
+
+    Private Function MakeLabel(text As String, x As Integer, y As Integer, f As System.Drawing.Font) As System.Windows.Forms.Label
+        Dim l As New System.Windows.Forms.Label()
+        l.Text = text
+        l.Font = f
+        l.ForeColor = System.Drawing.Color.FromArgb(40, 40, 40)
+        l.Location = New System.Drawing.Point(x, y)
+        l.AutoSize = True
+        Return l
+    End Function
+
+    Private Function MakeTextBox(x As Integer, y As Integer, w As Integer, initVal As String) As System.Windows.Forms.TextBox
+        Dim tb As New System.Windows.Forms.TextBox()
+        tb.Location = New System.Drawing.Point(x, y)
+        tb.Size = New System.Drawing.Size(w, 24)
+        tb.Text = initVal
+        Return tb
+    End Function
+End Class
