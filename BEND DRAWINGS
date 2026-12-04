@@ -1,0 +1,889 @@
+' ============================================================
+' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
+'
+' Supports both:
+'   - Active Sheet Metal Part (.ipt): Generates 5-view A3 bend
+'     drawing, annotates, saves .dwg, and exports .pdf.
+'   - Active Assembly (.iam): Recursively scans all eligible
+'     sheet-metal parts matching AllowedPartPatterns, generates
+'     every A3 bend drawing, saves .dwg and .pdf files into a
+'     Bend Pack folder, and summarizes results.
+' ============================================================
+
+Option Explicit On
+
+Class BendDrawingConfig
+    ' --- Template Path ---
+    Public Shared TemplatePath As String = "C:\Users\Public\Documents\Autodesk\Inventor 2025\Templates\en-US\UCT Folded\UCT-A3-Folded.dwg"
+
+    ' --- Accepted Part Naming Conventions ('0' = digit, 'X' = letter) ---
+    Public Shared AllowedPartPatterns As String() = { _
+        "0000-XXX-XX00-00", _
+        "00000-XXX-XX00-00", _
+        "0000-XX00-00", _
+        "00000-XX00-00"}
+
+    Public Shared EnforceNamingConventionInBatch As Boolean = True       ' True = batch mode only processes matching filenames
+    Public Shared EnforceNamingConventionOnSinglePart As Boolean = False  ' False = allows running on any open .ipt test part
+
+    ' --- Output & Export Settings ---
+    Public Shared AutoSaveDWG As Boolean = True
+    Public Shared AutoExportPDF As Boolean = True
+    Public Shared OutputSubfolderName As String = "Bend Drawings"
+    Public Shared OverwriteExistingFiles As Boolean = True
+    Public Shared CloseDrawingsInBatchMode As Boolean = True            ' Prevents RAM buildup on large assemblies
+
+    ' --- View & Bend Note Settings ---
+    Public Shared ShowBendCenterlines As Boolean = True
+    Public Shared OffsetFromBendLineMM As Double = 1.5
+    Public Shared TargetFlatWidthMM As Double = 185.0
+    Public Shared TargetFlatHeightMM As Double = 55.0
+
+    ' --- Flat Pattern Dimension Toggles & Offsets (mm on sheet) ---
+    Public Shared AddOverallBlankDimensions As Boolean = True
+    Public Shared AddBendDistances As Boolean = True                    ' Short arrows: outer edge to bend line
+    Public Shared AddBendLengths As Boolean = True                      ' Long arrows: length of bend line
+    Public Shared DimOffsetStepMM As Double = 7.0
+
+    ' --- Side-View Cross-Section Dimension Toggles ---
+    Public Shared AddSideViewDimensions As Boolean = True
+    Public Shared SideViewDimOffsetMM As Double = 6.5
+End Class
+
+
+' ============================================================
+' MAIN ENTRY POINT (AUTO-DETECTS PART VS. ASSEMBLY)
+' ============================================================
+Sub Main()
+    Dim ActiveDoc As Inventor.Document = ThisApplication.ActiveDocument
+    If ActiveDoc Is Nothing Then
+        System.Windows.Forms.MessageBox.Show("Please open a Sheet Metal Part (.ipt) or Assembly (.iam) first.", "Bend Drawing Generator")
+        Exit Sub
+    End If
+
+    If Not System.IO.File.Exists(BendDrawingConfig.TemplatePath) Then
+        System.Windows.Forms.MessageBox.Show("Template not found at:" & vbCrLf & BendDrawingConfig.TemplatePath, "Bend Drawing Generator")
+        Exit Sub
+    End If
+
+    Select Case ActiveDoc.DocumentType
+        Case Inventor.DocumentTypeEnum.kPartDocumentObject
+            RunSinglePartMode(CType(ActiveDoc, Inventor.PartDocument))
+
+        Case Inventor.DocumentTypeEnum.kAssemblyDocumentObject
+            RunBatchAssemblyMode(CType(ActiveDoc, Inventor.AssemblyDocument))
+
+        Case Else
+            System.Windows.Forms.MessageBox.Show("Please run this rule from a Sheet Metal Part (.ipt) or Assembly (.iam).", "Bend Drawing Generator")
+    End Select
+End Sub
+
+
+' ============================================================
+' NAMING PATTERN MATCHER ('0' = DIGIT, 'X' = LETTER)
+' ============================================================
+Function MatchesAllowedPartPattern(Name As String, Patterns As String()) As Boolean
+    If String.IsNullOrWhiteSpace(Name) OrElse Patterns Is Nothing Then Return False
+
+    For Each Pattern As String In Patterns
+        If String.IsNullOrWhiteSpace(Pattern) Then Continue For
+        Dim RegexPattern As String = BuildRegexFromMask(Pattern)
+        If System.Text.RegularExpressions.Regex.IsMatch(Name, RegexPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+            Return True
+        End If
+    Next
+
+    Return False
+End Function
+
+Function BuildRegexFromMask(Mask As String) As String
+    Dim Sb As New System.Text.StringBuilder("^")
+    For Each Ch As Char In Mask.Trim()
+        Select Case Ch
+            Case "0"c
+                Sb.Append("[0-9]")
+            Case "X"c, "x"c
+                Sb.Append("[A-Za-z]")
+            Case Else
+                Sb.Append(System.Text.RegularExpressions.Regex.Escape(Ch.ToString()))
+        End Select
+    Next
+    Sb.Append("$")
+    Return Sb.ToString()
+End Function
+
+
+' ============================================================
+' MODE 1: SINGLE SHEET METAL PART (.IPT)
+' ============================================================
+Sub RunSinglePartMode(PartDoc As Inventor.PartDocument)
+    If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then
+        System.Windows.Forms.MessageBox.Show("The active part is not a Sheet Metal component.", "Bend Drawing Generator")
+        Exit Sub
+    End If
+
+    If String.IsNullOrWhiteSpace(PartDoc.FullFileName) Then
+        System.Windows.Forms.MessageBox.Show("Please save the part file before generating its bend drawing.", "Bend Drawing Generator")
+        Exit Sub
+    End If
+
+    Dim PartName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
+    If BendDrawingConfig.EnforceNamingConventionOnSinglePart AndAlso _
+       Not MatchesAllowedPartPattern(PartName, BendDrawingConfig.AllowedPartPatterns) Then
+        System.Windows.Forms.MessageBox.Show( _
+            "Part filename '" & PartName & "' does not match any pattern in AllowedPartPatterns.", _
+            "Bend Drawing Generator", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning)
+        Exit Sub
+    End If
+
+    Dim OutputFolder As String = GetOrCreateOutputFolder(System.IO.Path.GetDirectoryName(PartDoc.FullFileName))
+    Dim ErrorMsg As String = ""
+    Dim SavedDwgPath As String = ""
+    Dim SavedPdfPath As String = ""
+
+    If GenerateSingleBendDrawing(PartDoc, OutputFolder, False, SavedDwgPath, SavedPdfPath, ErrorMsg) Then
+        Dim Msg As String = "Bend drawing generated successfully."
+        If Not String.IsNullOrWhiteSpace(SavedDwgPath) Then Msg &= vbCrLf & "• DWG: " & System.IO.Path.GetFileName(SavedDwgPath)
+        If Not String.IsNullOrWhiteSpace(SavedPdfPath) Then Msg &= vbCrLf & "• PDF: " & System.IO.Path.GetFileName(SavedPdfPath)
+        System.Windows.Forms.MessageBox.Show(Msg, "Bend Drawing Generator", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Information)
+    Else
+        System.Windows.Forms.MessageBox.Show("Failed to generate bend drawing:" & vbCrLf & ErrorMsg, "Bend Drawing Generator", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Error)
+    End If
+End Sub
+
+
+' ============================================================
+' MODE 2: BATCH ASSEMBLY BEND PACK (.IAM)
+' ============================================================
+Sub RunBatchAssemblyMode(AssemblyDoc As Inventor.AssemblyDocument)
+    If String.IsNullOrWhiteSpace(AssemblyDoc.FullFileName) Then
+        System.Windows.Forms.MessageBox.Show("Please save the assembly file before generating a batch bend pack.", "Bend Drawing Generator")
+        Exit Sub
+    End If
+
+    ' Collect all unique eligible sheet-metal parts across the assembly and subassemblies
+    Dim SheetMetalDocs As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
+    Dim SkippedByNameCount As Integer = 0
+    CollectEligibleSheetMetalParts(AssemblyDoc.ComponentDefinition.Occurrences, SheetMetalDocs, SkippedByNameCount)
+
+    If SheetMetalDocs.Count = 0 Then
+        Dim EmptyMsg As String = "No eligible Sheet Metal parts were found in this assembly."
+        If SkippedByNameCount > 0 Then
+            EmptyMsg &= vbCrLf & "(" & SkippedByNameCount & " sheet-metal part(s) were skipped because their filenames did not match AllowedPartPatterns.)"
+        End If
+        System.Windows.Forms.MessageBox.Show(EmptyMsg, "Bend Pack Generator")
+        Exit Sub
+    End If
+
+    Dim PromptMsg As String = "Found " & SheetMetalDocs.Count & " eligible Sheet Metal part(s)."
+    If SkippedByNameCount > 0 Then
+        PromptMsg &= vbCrLf & "(" & SkippedByNameCount & " unmatched filename(s) ignored.)"
+    End If
+    PromptMsg &= vbCrLf & vbCrLf & "Generate A3 bend drawings (DWG + PDF) for all of them now?"
+
+    Dim ConfirmResult = System.Windows.Forms.MessageBox.Show( _
+        PromptMsg, _
+        "Batch Bend Pack Generator", _
+        System.Windows.Forms.MessageBoxButtons.YesNo, _
+        System.Windows.Forms.MessageBoxIcon.Question)
+    If ConfirmResult <> System.Windows.Forms.DialogResult.Yes Then Exit Sub
+
+    Dim OutputFolder As String = GetOrCreateOutputFolder(System.IO.Path.GetDirectoryName(AssemblyDoc.FullFileName))
+    Dim SuccessCount As Integer = 0
+    Dim FailedList As New System.Collections.Generic.List(Of String)
+
+    ThisApplication.UserInterfaceManager.UserInteractionDisabled = True
+    Try
+        For Each Kvp In SheetMetalDocs
+            Dim PartDoc As Inventor.PartDocument = Kvp.Value
+            Dim PartFileName As String = System.IO.Path.GetFileName(PartDoc.FullFileName)
+            Dim DwgOut As String = "", PdfOut As String = "", ErrOut As String = ""
+
+            If GenerateSingleBendDrawing(PartDoc, OutputFolder, BendDrawingConfig.CloseDrawingsInBatchMode, DwgOut, PdfOut, ErrOut) Then
+                SuccessCount += 1
+            Else
+                FailedList.Add(PartFileName & " (" & ErrOut & ")")
+            End If
+        Next
+    Finally
+        ThisApplication.UserInterfaceManager.UserInteractionDisabled = False
+    End Try
+
+    Dim Summary As String = _
+        "Batch Bend Pack Complete!" & vbCrLf & vbCrLf & _
+        "• Generated: " & SuccessCount & " of " & SheetMetalDocs.Count & " part(s)" & vbCrLf & _
+        "• Output Folder: " & OutputFolder
+
+    If FailedList.Count > 0 Then
+        Summary &= vbCrLf & vbCrLf & "Skipped / Failed:" & vbCrLf & "• " & String.Join(vbCrLf & "• ", FailedList)
+    End If
+
+    Summary &= vbCrLf & vbCrLf & "Open the output folder now?"
+
+    If System.Windows.Forms.MessageBox.Show(Summary, "Batch Bend Pack Complete", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Information) = System.Windows.Forms.DialogResult.Yes Then
+        Try : System.Diagnostics.Process.Start("explorer.exe", OutputFolder) : Catch : End Try
+    End If
+End Sub
+
+Sub CollectEligibleSheetMetalParts( _
+    Occurrences As Inventor.ComponentOccurrences, _
+    SheetMetalDocs As System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument), _
+    ByRef SkippedByNameCount As Integer)
+
+    For Each Occ As Inventor.ComponentOccurrence In Occurrences
+        If Occ.Suppressed Then Continue For
+
+        If Occ.DefinitionDocumentType = Inventor.DocumentTypeEnum.kAssemblyDocumentObject Then
+            Dim SubDoc As Inventor.AssemblyDocument = TryCast(Occ.Definition.Document, Inventor.AssemblyDocument)
+            If SubDoc IsNot Nothing Then CollectEligibleSheetMetalParts(SubDoc.ComponentDefinition.Occurrences, SheetMetalDocs, SkippedByNameCount)
+            Continue For
+        End If
+
+        Dim PartDoc As Inventor.PartDocument = TryCast(Occ.Definition.Document, Inventor.PartDocument)
+        If PartDoc Is Nothing OrElse String.IsNullOrWhiteSpace(PartDoc.FullFileName) Then Continue For
+        If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then Continue For
+
+        If BendDrawingConfig.EnforceNamingConventionInBatch Then
+            Dim PartName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
+            If Not MatchesAllowedPartPattern(PartName, BendDrawingConfig.AllowedPartPatterns) Then
+                SkippedByNameCount += 1
+                Continue For
+            End If
+        End If
+
+        If Not SheetMetalDocs.ContainsKey(PartDoc.FullFileName) Then
+            SheetMetalDocs.Add(PartDoc.FullFileName, PartDoc)
+        End If
+    Next
+End Sub
+
+
+' ============================================================
+' CORE PIPELINE: BUILD, ANNOTATE, SAVE DWG & EXPORT PDF
+' ============================================================
+Function GenerateSingleBendDrawing( _
+    PartDoc As Inventor.PartDocument, _
+    OutputFolder As String, _
+    CloseAfterSave As Boolean, _
+    ByRef OutDwgPath As String, _
+    ByRef OutPdfPath As String, _
+    ByRef OutError As String) As Boolean
+
+    Dim DrawDoc As Inventor.DrawingDocument = Nothing
+    Try
+        ' 1. Orient Flat Pattern so majority of bends are UP
+        OrientFlatPatternMajorityUp(PartDoc)
+
+        ' 2. Create drawing from UCT-A3-Folded template (visible only if kept open)
+        DrawDoc = CType( _
+            ThisApplication.Documents.Add(Inventor.DocumentTypeEnum.kDrawingDocumentObject, BendDrawingConfig.TemplatePath, Not CloseAfterSave), _
+            Inventor.DrawingDocument)
+        Dim Sheet As Inventor.Sheet = DrawDoc.ActiveSheet
+        Dim TG As Inventor.TransientGeometry = ThisApplication.TransientGeometry
+        Dim ViewScale As Double = CalculateOptimalScale(PartDoc)
+
+        ' 3A. Top-Left: Flat Pattern View
+        Dim FlatOptions As Inventor.NameValueMap = ThisApplication.TransientObjects.CreateNameValueMap()
+        FlatOptions.Add("SheetMetalFoldedModel", False)
+        Dim PtFlat As Inventor.Point2d = TG.CreatePoint2d(12.0, 23.5)
+        Dim FlatView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
+            PartDoc, PtFlat, ViewScale, _
+            Inventor.ViewOrientationTypeEnum.kDefaultViewOrientation, _
+            Inventor.DrawingViewStyleEnum.kHiddenLineRemovedDrawingViewStyle, _
+            "", Nothing, FlatOptions)
+
+        If BendDrawingConfig.ShowBendCenterlines Then
+            Try : FlatView.DisplayBendCenterlines = True : Catch : End Try
+        End If
+
+        ' 3B. Middle-Left: Folded Front Base View (Flanges facing viewer)
+        Dim FoldedOptions As Inventor.NameValueMap = ThisApplication.TransientObjects.CreateNameValueMap()
+        FoldedOptions.Add("SheetMetalFoldedModel", True)
+        Dim PtFront As Inventor.Point2d = TG.CreatePoint2d(12.0, 14.5)
+        Dim FrontView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
+            PartDoc, PtFront, ViewScale, _
+            Inventor.ViewOrientationTypeEnum.kFrontViewOrientation, _
+            Inventor.DrawingViewStyleEnum.kHiddenLineRemovedDrawingViewStyle, _
+            "", Nothing, FoldedOptions)
+
+        AlignFoldedViewToFlatPattern(PartDoc, FrontView)
+        DrawDoc.Update2(True)
+
+        ' 3C. Bottom-Left: Folded Bottom Projected View
+        Dim PtBottom As Inventor.Point2d = TG.CreatePoint2d(12.0, 6.5)
+        Dim BottomView As Inventor.DrawingView = Sheet.DrawingViews.AddProjectedView( _
+            FrontView, PtBottom, Inventor.DrawingViewStyleEnum.kFromBaseDrawingViewStyle)
+
+        ' 3D. Middle-Right: Folded Right Side Projected View
+        Dim PtRight As Inventor.Point2d = TG.CreatePoint2d(31.5, 14.5)
+        Dim RightView As Inventor.DrawingView = Sheet.DrawingViews.AddProjectedView( _
+            FrontView, PtRight, Inventor.DrawingViewStyleEnum.kFromBaseDrawingViewStyle)
+
+        ' 3E. Top-Right: Folded Isometric View
+        Dim PtIso As Inventor.Point2d = TG.CreatePoint2d(32.5, 22.5)
+        Dim IsoView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
+            PartDoc, PtIso, ViewScale, _
+            Inventor.ViewOrientationTypeEnum.kIsoTopRightViewOrientation, _
+            Inventor.DrawingViewStyleEnum.kHiddenLineRemovedDrawingViewStyle, _
+            "", Nothing, FoldedOptions)
+
+        ' 4. Add Bend Notes along every bend line
+        Dim OffsetCM As Double = DrawDoc.UnitsOfMeasure.ConvertUnits(BendDrawingConfig.OffsetFromBendLineMM, "mm", "cm")
+        For Each Curve As Inventor.DrawingCurve In FlatView.DrawingCurves
+            If Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendUpEdge OrElse _
+               Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendDownEdge Then
+
+                Dim Note As Inventor.BendNote = Sheet.DrawingNotes.BendNotes.Add(Curve)
+                If OffsetCM <> 0 Then
+                    NudgeNotePerpendicularToCurve(Note, Curve, OffsetCM)
+                End If
+            End If
+        Next
+
+        ' 5. Add Flat Pattern blank & bend dimensions
+        AddFlatPatternDimensions(DrawDoc, Sheet, FlatView)
+
+        ' 6. Add Right Side-View cross-section dimensions
+        If BendDrawingConfig.AddSideViewDimensions Then
+            DrawDoc.Update2(True)
+            AddRightSideViewDimensions(DrawDoc, Sheet, RightView)
+        End If
+
+        DrawDoc.Update2(True)
+
+        ' 7. Save DWG and/or Export PDF
+        Dim BaseFileName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
+
+        If BendDrawingConfig.AutoSaveDWG Then
+            Dim DwgPath As String = System.IO.Path.Combine(OutputFolder, BaseFileName & ".dwg")
+            If BendDrawingConfig.OverwriteExistingFiles OrElse Not System.IO.File.Exists(DwgPath) Then
+                DrawDoc.SaveAs(DwgPath, False)
+                OutDwgPath = DwgPath
+            End If
+        End If
+
+        If BendDrawingConfig.AutoExportPDF Then
+            Dim PdfPath As String = System.IO.Path.Combine(OutputFolder, BaseFileName & ".pdf")
+            If BendDrawingConfig.OverwriteExistingFiles OrElse Not System.IO.File.Exists(PdfPath) Then
+                ExportDrawingToPDF(DrawDoc, PdfPath)
+                OutPdfPath = PdfPath
+            End If
+        End If
+
+        If CloseAfterSave AndAlso DrawDoc IsNot Nothing Then
+            DrawDoc.Close(True)
+        End If
+
+        Return True
+
+    Catch ex As Exception
+        OutError = ex.Message
+        If CloseAfterSave AndAlso DrawDoc IsNot Nothing Then
+            Try : DrawDoc.Close(True) : Catch : End Try
+        End If
+        Return False
+    End Try
+End Function
+
+Function GetOrCreateOutputFolder(BaseFolder As String) As String
+    Dim TargetFolder As String = If(String.IsNullOrWhiteSpace(BendDrawingConfig.OutputSubfolderName), _
+                                    BaseFolder, _
+                                    System.IO.Path.Combine(BaseFolder, BendDrawingConfig.OutputSubfolderName))
+    If Not System.IO.Directory.Exists(TargetFolder) Then
+        System.IO.Directory.CreateDirectory(TargetFolder)
+    End If
+    Return TargetFolder
+End Function
+
+
+' ============================================================
+' PDF TRANSLATOR HELPER (INVENTOR NATIVE PDF ADD-IN)
+' ============================================================
+Sub ExportDrawingToPDF(DrawDoc As Inventor.DrawingDocument, PdfFilePath As String)
+    Dim PDFAddIn As Inventor.TranslatorAddIn = CType( _
+        ThisApplication.ApplicationAddIns.ItemById("{0AC6FD96-2F4D-42CE-8BE0-8AEA580399E4}"), _
+        Inventor.TranslatorAddIn)
+
+    Dim Context As Inventor.TranslationContext = ThisApplication.TransientObjects.CreateTranslationContext()
+    Context.Type = Inventor.IOMechanismEnum.kFileBrowseIOMechanism
+
+    Dim Options As Inventor.NameValueMap = ThisApplication.TransientObjects.CreateNameValueMap()
+    Dim DataMedium As Inventor.DataMedium = ThisApplication.TransientObjects.CreateDataMedium()
+    DataMedium.FileName = PdfFilePath
+
+    If PDFAddIn.HasSaveCopyAsOptions(DrawDoc, Context, Options) Then
+        Options.Value("All_Color_AS_Black") = 0
+        Options.Value("Remove_Line_Weights") = 0
+        Options.Value("Vector_Resolution") = 400
+        Options.Value("Sheet_Range") = Inventor.PrintRangeEnum.kPrintAllSheets
+    End If
+
+    PDFAddIn.SaveCopyAs(DrawDoc, Context, Options, DataMedium)
+End Sub
+
+
+' ============================================================
+' HELPER 6: RIGHT SIDE-VIEW PROFILE DIMENSIONS
+' ============================================================
+Sub AddRightSideViewDimensions( _
+    DrawDoc As Inventor.DrawingDocument, _
+    Sheet As Inventor.Sheet, _
+    SideView As Inventor.DrawingView)
+
+    Try
+        Dim TG As Inventor.TransientGeometry = ThisApplication.TransientGeometry
+        Dim GenDims As Inventor.GeneralDimensions = Sheet.DrawingDimensions.GeneralDimensions
+        Dim OffsetCM As Double = DrawDoc.UnitsOfMeasure.ConvertUnits(BendDrawingConfig.SideViewDimOffsetMM, "mm", "cm")
+
+        Dim ViewLeft As Double = SideView.Left
+        Dim ViewRight As Double = SideView.Left + SideView.Width
+        Dim ViewTop As Double = SideView.Top
+        Dim ViewBottom As Double = SideView.Top - SideView.Height
+        Dim ViewMidX As Double = (ViewLeft + ViewRight) / 2.0
+        Dim ViewMidY As Double = (ViewTop + ViewBottom) / 2.0
+
+        Dim HorizCurves As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
+        Dim VertCurves As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
+        Dim ArcCurves As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
+
+        For Each Curve As Inventor.DrawingCurve In SideView.DrawingCurves
+            If Curve.CurveType = Inventor.CurveTypeEnum.kCircularArcCurve Then
+                ArcCurves.Add(Curve)
+                Continue For
+            End If
+
+            If Curve.CurveType = Inventor.CurveTypeEnum.kLineSegmentCurve AndAlso _
+               Curve.StartPoint IsNot Nothing AndAlso Curve.EndPoint IsNot Nothing Then
+
+                Dim Dx As Double = Math.Abs(Curve.EndPoint.X - Curve.StartPoint.X)
+                Dim Dy As Double = Math.Abs(Curve.EndPoint.Y - Curve.StartPoint.Y)
+                If Dx > Dy * 5.0 Then
+                    HorizCurves.Add(Curve)
+                ElseIf Dy > Dx * 5.0 Then
+                    VertCurves.Add(Curve)
+                End If
+            End If
+        Next
+
+        Dim TopSeg As Inventor.DrawingCurve = Nothing, BottomSeg As Inventor.DrawingCurve = Nothing
+        Dim LeftSeg As Inventor.DrawingCurve = Nothing, RightSeg As Inventor.DrawingCurve = Nothing
+        Dim MaxY As Double = Double.MinValue, MinY As Double = Double.MaxValue
+        Dim MinX As Double = Double.MaxValue, MaxX As Double = Double.MinValue
+
+        For Each HC As Inventor.DrawingCurve In HorizCurves
+            Dim MidY As Double = (HC.StartPoint.Y + HC.EndPoint.Y) / 2.0
+            If MidY > MaxY Then MaxY = MidY : TopSeg = HC
+            If MidY < MinY Then MinY = MidY : BottomSeg = HC
+        Next
+
+        For Each VC As Inventor.DrawingCurve In VertCurves
+            Dim MidX As Double = (VC.StartPoint.X + VC.EndPoint.X) / 2.0
+            If MidX < MinX Then MinX = MidX : LeftSeg = VC
+            If MidX > MaxX Then MaxX = MidX : RightSeg = VC
+        Next
+
+        If LeftSeg IsNot Nothing AndAlso RightSeg IsNot Nothing Then
+            Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftSeg)
+            Dim IntentR As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightSeg)
+            Dim TextPtW As Inventor.Point2d = TG.CreatePoint2d(ViewMidX, ViewTop + OffsetCM)
+            GenDims.AddLinear(TextPtW, IntentL, IntentR, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+        End If
+
+        If TopSeg IsNot Nothing AndAlso BottomSeg IsNot Nothing Then
+            Dim IntentT As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopSeg)
+            Dim IntentB As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottomSeg)
+            Dim TextPtH As Inventor.Point2d = TG.CreatePoint2d(ViewRight + OffsetCM, ViewMidY)
+            GenDims.AddLinear(TextPtH, IntentT, IntentB, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+        End If
+
+        Dim PlacedThickness As Boolean = False
+        For i As Integer = 0 To HorizCurves.Count - 2
+            If PlacedThickness Then Exit For
+            Dim Y1 As Double = (HorizCurves(i).StartPoint.Y + HorizCurves(i).EndPoint.Y) / 2.0
+            Dim Len1 As Double = Math.Abs(HorizCurves(i).EndPoint.X - HorizCurves(i).StartPoint.X)
+            If Len1 < 0.05 Then Continue For
+
+            For j As Integer = i + 1 To HorizCurves.Count - 1
+                Dim Y2 As Double = (HorizCurves(j).StartPoint.Y + HorizCurves(j).EndPoint.Y) / 2.0
+                Dim Len2 As Double = Math.Abs(HorizCurves(j).EndPoint.X - HorizCurves(j).StartPoint.X)
+                If Len2 < 0.05 Then Continue For
+
+                Dim GapCM As Double = Math.Abs(Y1 - Y2)
+                If GapCM > 0.015 AndAlso GapCM < 0.6 Then
+                    Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(HorizCurves(i))
+                    Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(HorizCurves(j))
+                    Dim TextPtT As Inventor.Point2d = TG.CreatePoint2d(ViewLeft - OffsetCM, (Y1 + Y2) / 2.0)
+                    GenDims.AddLinear(TextPtT, Int1, Int2, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+                    PlacedThickness = True
+                    Exit For
+                End If
+            Next
+        Next
+
+        If Not PlacedThickness Then
+            For i As Integer = 0 To VertCurves.Count - 2
+                If PlacedThickness Then Exit For
+                Dim X1 As Double = (VertCurves(i).StartPoint.X + VertCurves(i).EndPoint.X) / 2.0
+                Dim Len1 As Double = Math.Abs(VertCurves(i).EndPoint.Y - VertCurves(i).StartPoint.Y)
+                If Len1 < 0.05 Then Continue For
+
+                For j As Integer = i + 1 To VertCurves.Count - 1
+                    Dim X2 As Double = (VertCurves(j).StartPoint.X + VertCurves(j).EndPoint.X) / 2.0
+                    Dim Len2 As Double = Math.Abs(VertCurves(j).EndPoint.Y - VertCurves(j).StartPoint.Y)
+                    If Len2 < 0.05 Then Continue For
+
+                    Dim GapCM As Double = Math.Abs(X1 - X2)
+                    If GapCM > 0.015 AndAlso GapCM < 0.6 Then
+                        Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(VertCurves(i))
+                        Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(VertCurves(j))
+                        Dim TextPtT As Inventor.Point2d = TG.CreatePoint2d((X1 + X2) / 2.0, ViewBottom - OffsetCM)
+                        GenDims.AddLinear(TextPtT, Int1, Int2, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+                        PlacedThickness = True
+                        Exit For
+                    End If
+                Next
+            Next
+        End If
+
+        If ArcCurves.Count > 0 Then
+            Dim BestArc As Inventor.DrawingCurve = ArcCurves(0)
+            Dim BestScore As Double = Double.MinValue
+            For Each AC As Inventor.DrawingCurve In ArcCurves
+                If AC.MidPoint Is Nothing Then Continue For
+                Dim Score As Double = AC.MidPoint.X + AC.MidPoint.Y
+                If Score > BestScore Then
+                    BestScore = Score
+                    BestArc = AC
+                End If
+            Next
+
+            Dim ArcIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestArc)
+            Dim AnchorPt As Inventor.Point2d = If(BestArc.MidPoint IsNot Nothing, BestArc.MidPoint, TG.CreatePoint2d(ViewRight, ViewTop))
+            Dim TextPtR As Inventor.Point2d = TG.CreatePoint2d(AnchorPt.X + (OffsetCM * 1.4), AnchorPt.Y + (OffsetCM * 1.4))
+            GenDims.AddRadius(TextPtR, ArcIntent)
+        End If
+    Catch
+    End Try
+End Sub
+
+
+' ============================================================
+' HELPER 5: FLAT PATTERN BLANK & BEND DIMENSIONS
+' ============================================================
+Sub AddFlatPatternDimensions( _
+    DrawDoc As Inventor.DrawingDocument, _
+    Sheet As Inventor.Sheet, _
+    FlatView As Inventor.DrawingView)
+
+    Try
+        Dim TG As Inventor.TransientGeometry = ThisApplication.TransientGeometry
+        Dim GenDims As Inventor.GeneralDimensions = Sheet.DrawingDimensions.GeneralDimensions
+        Dim StepCM As Double = DrawDoc.UnitsOfMeasure.ConvertUnits(BendDrawingConfig.DimOffsetStepMM, "mm", "cm")
+
+        Dim ViewLeft As Double = FlatView.Left
+        Dim ViewRight As Double = FlatView.Left + FlatView.Width
+        Dim ViewTop As Double = FlatView.Top
+        Dim ViewBottom As Double = FlatView.Top - FlatView.Height
+        Dim ViewMidX As Double = (ViewLeft + ViewRight) / 2.0
+        Dim ViewMidY As Double = (ViewTop + ViewBottom) / 2.0
+
+        Dim LeftmostCurve As Inventor.DrawingCurve = Nothing
+        Dim RightmostCurve As Inventor.DrawingCurve = Nothing
+        Dim TopmostCurve As Inventor.DrawingCurve = Nothing
+        Dim BottommostCurve As Inventor.DrawingCurve = Nothing
+
+        Dim MinX As Double = Double.MaxValue, MaxX As Double = Double.MinValue
+        Dim MaxY As Double = Double.MinValue, MinY As Double = Double.MaxValue
+
+        Dim BendCurves As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
+
+        For Each Curve As Inventor.DrawingCurve In FlatView.DrawingCurves
+            If Curve.StartPoint Is Nothing OrElse Curve.EndPoint Is Nothing Then Continue For
+
+            If Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendUpEdge OrElse _
+               Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendDownEdge Then
+                BendCurves.Add(Curve)
+                Continue For
+            End If
+
+            If Curve.CurveType = Inventor.CurveTypeEnum.kLineSegmentCurve Then
+                Dim Dx As Double = Math.Abs(Curve.EndPoint.X - Curve.StartPoint.X)
+                Dim Dy As Double = Math.Abs(Curve.EndPoint.Y - Curve.StartPoint.Y)
+                Dim MidX As Double = (Curve.StartPoint.X + Curve.EndPoint.X) / 2.0
+                Dim MidY As Double = (Curve.StartPoint.Y + Curve.EndPoint.Y) / 2.0
+
+                If Dy > Dx Then
+                    If MidX < MinX Then MinX = MidX : LeftmostCurve = Curve
+                    If MidX > MaxX Then MaxX = MidX : RightmostCurve = Curve
+                ElseIf Dx > Dy Then
+                    If MidY > MaxY Then MaxY = MidY : TopmostCurve = Curve
+                    If MidY < MinY Then MinY = MidY : BottommostCurve = Curve
+                End If
+            End If
+        Next
+
+        If BendDrawingConfig.AddOverallBlankDimensions Then
+            If LeftmostCurve IsNot Nothing AndAlso RightmostCurve IsNot Nothing Then
+                Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftmostCurve)
+                Dim IntentR As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightmostCurve)
+                Dim TextPtX As Inventor.Point2d = TG.CreatePoint2d(ViewMidX, ViewTop + (StepCM * 1.6))
+                GenDims.AddLinear(TextPtX, IntentL, IntentR, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+            End If
+
+            If TopmostCurve IsNot Nothing AndAlso BottommostCurve IsNot Nothing Then
+                Dim IntentT As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopmostCurve)
+                Dim IntentB As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottommostCurve)
+                Dim TextPtY As Inventor.Point2d = TG.CreatePoint2d(ViewLeft - (StepCM * 1.6), ViewMidY)
+                GenDims.AddLinear(TextPtY, IntentT, IntentB, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+            End If
+        End If
+
+        Dim LeftOffsetCount As Integer = 1
+        Dim RightOffsetCount As Integer = 1
+        Dim TopOffsetCount As Integer = 1
+        Dim BottomOffsetCount As Integer = 1
+
+        For Each BendCurve As Inventor.DrawingCurve In BendCurves
+            Dim BDx As Double = Math.Abs(BendCurve.EndPoint.X - BendCurve.StartPoint.X)
+            Dim BDy As Double = Math.Abs(BendCurve.EndPoint.Y - BendCurve.StartPoint.Y)
+            Dim BMidX As Double = (BendCurve.StartPoint.X + BendCurve.EndPoint.X) / 2.0
+            Dim BMidY As Double = (BendCurve.StartPoint.Y + BendCurve.EndPoint.Y) / 2.0
+            Dim BendIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BendCurve)
+
+            If BDx >= BDy Then
+                If BendDrawingConfig.AddBendDistances Then
+                    Dim DistToTop As Double = Math.Abs(MaxY - BMidY)
+                    Dim DistToBottom As Double = Math.Abs(BMidY - MinY)
+
+                    If DistToTop <= DistToBottom AndAlso TopmostCurve IsNot Nothing Then
+                        Dim TopIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopmostCurve)
+                        Dim DimX As Double = ViewRight + (StepCM * RightOffsetCount)
+                        Dim DimY As Double = (MaxY + BMidY) / 2.0
+                        GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), TopIntent, BendIntent, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+                        RightOffsetCount += 1
+                    ElseIf BottommostCurve IsNot Nothing Then
+                        Dim BotIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottommostCurve)
+                        Dim DimX As Double = ViewRight + (StepCM * RightOffsetCount)
+                        Dim DimY As Double = (BMidY + MinY) / 2.0
+                        GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), BotIntent, BendIntent, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+                        RightOffsetCount += 1
+                    End If
+                End If
+
+                If BendDrawingConfig.AddBendLengths Then
+                    Dim IsUpperHalf As Boolean = (BMidY >= ViewMidY)
+                    Dim TextY As Double = If(IsUpperHalf, ViewTop + (StepCM * 0.75 * TopOffsetCount), ViewBottom - (StepCM * 0.85 * BottomOffsetCount))
+                    GenDims.AddLinear(TG.CreatePoint2d(BMidX, TextY), BendIntent, , Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+                    If IsUpperHalf Then TopOffsetCount += 1 Else BottomOffsetCount += 1
+                End If
+
+            Else
+                If BendDrawingConfig.AddBendDistances Then
+                    Dim DistToLeft As Double = Math.Abs(BMidX - MinX)
+                    Dim DistToRight As Double = Math.Abs(MaxX - BMidX)
+
+                    If DistToLeft <= DistToRight AndAlso LeftmostCurve IsNot Nothing Then
+                        Dim LeftIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftmostCurve)
+                        Dim DimX As Double = (MinX + BMidX) / 2.0
+                        Dim DimY As Double = ViewBottom - (StepCM * BottomOffsetCount)
+                        GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), LeftIntent, BendIntent, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+                        BottomOffsetCount += 1
+                    ElseIf RightmostCurve IsNot Nothing Then
+                        Dim RightIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightmostCurve)
+                        Dim DimX As Double = (BMidX + MaxX) / 2.0
+                        Dim DimY As Double = ViewBottom - (StepCM * BottomOffsetCount)
+                        GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), RightIntent, BendIntent, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+                        BottomOffsetCount += 1
+                    End If
+                End If
+
+                If BendDrawingConfig.AddBendLengths Then
+                    Dim IsLeftHalf As Boolean = (BMidX <= ViewMidX)
+                    Dim TextX As Double = If(IsLeftHalf, ViewLeft - (StepCM * 0.75 * LeftOffsetCount), ViewRight + (StepCM * 0.85 * RightOffsetCount))
+                    GenDims.AddLinear(TG.CreatePoint2d(TextX, BMidY), BendIntent, , Inventor.DimensionTypeEnum.kVerticalDimensionType)
+                    If IsLeftHalf Then LeftOffsetCount += 1 Else RightOffsetCount += 1
+                End If
+            End If
+        Next
+    Catch
+    End Try
+End Sub
+
+
+' ============================================================
+' HELPER 1: LOCK FOLDED FRONT VIEW WITH FLANGES TOWARD VIEWER
+' ============================================================
+Sub AlignFoldedViewToFlatPattern(PartDoc As Inventor.PartDocument, TargetView As Inventor.DrawingView)
+    Try
+        Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+        Dim TG As Inventor.TransientGeometry = ThisApplication.TransientGeometry
+
+        Dim BroadFace As Inventor.Face = Nothing
+        Dim MaxArea As Double = -1.0
+        For Each Body As Inventor.SurfaceBody In SMDef.SurfaceBodies
+            If Not Body.IsSolid Then Continue For
+            For Each F As Inventor.Face In Body.Faces
+                If F.SurfaceType = Inventor.SurfaceTypeEnum.kPlaneSurface Then
+                    If F.Evaluator.Area > MaxArea Then
+                        MaxArea = F.Evaluator.Area
+                        BroadFace = F
+                    End If
+                End If
+            Next
+        Next
+        If BroadFace Is Nothing Then Exit Sub
+
+        Dim SurfEval As Inventor.SurfaceEvaluator = BroadFace.Evaluator
+        Dim MinP As Inventor.Point2d = SurfEval.ParamRangeRect.MinPoint
+        Dim MaxP As Inventor.Point2d = SurfEval.ParamRangeRect.MaxPoint
+        Dim MidParams() As Double = {(MinP.X + MaxP.X) / 2.0, (MinP.Y + MaxP.Y) / 2.0}
+        Dim Normals() As Double = {}
+        SurfEval.GetNormal(MidParams, Normals)
+
+        Dim FaceOutwardNormal As Inventor.Vector = TG.CreateVector(Normals(0), Normals(1), Normals(2))
+        If FaceOutwardNormal.Length < 0.0001 Then Exit Sub
+        FaceOutwardNormal.Normalize()
+
+        Dim Box As Inventor.Box = SMDef.RangeBox
+        Dim PartCenter As Inventor.Point = TG.CreatePoint( _
+            (Box.MinPoint.X + Box.MaxPoint.X) / 2.0, _
+            (Box.MinPoint.Y + Box.MaxPoint.Y) / 2.0, _
+            (Box.MinPoint.Z + Box.MaxPoint.Z) / 2.0)
+
+        Dim FacePtArr() As Double = {}
+        SurfEval.GetPointAtParam(MidParams, FacePtArr)
+        Dim FaceCenter As Inventor.Point = TG.CreatePoint(FacePtArr(0), FacePtArr(1), FacePtArr(2))
+
+        Dim ToFlangesVec As Inventor.Vector = TG.CreateVector( _
+            PartCenter.X - FaceCenter.X, _
+            PartCenter.Y - FaceCenter.Y, _
+            PartCenter.Z - FaceCenter.Z)
+
+        Dim ViewDir As Inventor.Vector = FaceOutwardNormal.Copy()
+        If ToFlangesVec.Length > 0.001 Then
+            If ViewDir.DotProduct(ToFlangesVec) < 0 Then
+                ViewDir.ScaleBy(-1.0)
+            End If
+        Else
+            ViewDir.ScaleBy(-1.0)
+        End If
+        ViewDir.Normalize()
+
+        Dim LongestEdgeVec As Inventor.Vector = Nothing
+        Dim MaxLen As Double = -1.0
+        For Each E As Inventor.Edge In BroadFace.Edges
+            If E.GeometryType = Inventor.CurveTypeEnum.kLineSegmentCurve Then
+                Dim Seg As Inventor.LineSegment = CType(E.Geometry, Inventor.LineSegment)
+                Dim L As Double = Seg.StartPoint.DistanceTo(Seg.EndPoint)
+                If L > MaxLen Then
+                    MaxLen = L
+                    LongestEdgeVec = TG.CreateVector( _
+                        Seg.EndPoint.X - Seg.StartPoint.X, _
+                        Seg.EndPoint.Y - Seg.StartPoint.Y, _
+                        Seg.EndPoint.Z - Seg.StartPoint.Z)
+                End If
+            End If
+        Next
+
+        Dim UpVec As Inventor.Vector = Nothing
+        If LongestEdgeVec IsNot Nothing AndAlso LongestEdgeVec.Length > 0.0001 Then
+            LongestEdgeVec.Normalize()
+            UpVec = ViewDir.CrossProduct(LongestEdgeVec)
+            If UpVec.Length < 0.0001 Then
+                UpVec = TG.CreateVector(0, 1, 0)
+            Else
+                UpVec.Normalize()
+            End If
+        Else
+            UpVec = TG.CreateVector(0, 1, 0)
+        End If
+
+        Dim EyePt As Inventor.Point = TG.CreatePoint( _
+            PartCenter.X + (ViewDir.X * 50.0), _
+            PartCenter.Y + (ViewDir.Y * 50.0), _
+            PartCenter.Z + (ViewDir.Z * 50.0))
+
+        Dim Cam As Inventor.Camera = TargetView.Camera
+        Cam.Target = PartCenter
+        Cam.Eye = EyePt
+        Cam.UpVector = TG.CreateUnitVector(UpVec.X, UpVec.Y, UpVec.Z)
+        Cam.ApplyWithoutTransition()
+    Catch
+    End Try
+End Sub
+
+
+' ============================================================
+' HELPER 2: ORIENT FLAT PATTERN MAJORITY BENDS UP
+' ============================================================
+Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument)
+    Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+    If Not SMDef.HasFlatPattern Then
+        SMDef.Unfold()
+    End If
+
+    Dim FP As Inventor.FlatPattern = SMDef.FlatPattern
+    Dim UpCount As Integer = 0
+    Dim DownCount As Integer = 0
+
+    For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendUpFlatPatternEdge, True)
+        UpCount += 1
+    Next
+    For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendDownFlatPatternEdge, True)
+        DownCount += 1
+    Next
+
+    If DownCount > UpCount Then
+        FP.FlipBaseFace()
+        PartDoc.Update2(True)
+    End If
+
+    Try : FP.ExitEdit() : Catch : End Try
+End Sub
+
+
+' ============================================================
+' HELPER 3: PICK CLEAN STANDARD SCALE FOR A3 SHEET
+' ============================================================
+Function CalculateOptimalScale(PartDoc As Inventor.PartDocument) As Double
+    Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+    Dim FP As Inventor.FlatPattern = SMDef.FlatPattern
+    Dim Box As Inventor.Box = FP.Body.RangeBox
+
+    Dim LenMM As Double = PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.X - Box.MinPoint.X), "cm", "mm")
+    Dim WidMM As Double = PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.Y - Box.MinPoint.Y), "cm", "mm")
+    Dim MaxDimMM As Double = Math.Max(LenMM, WidMM)
+    Dim MinDimMM As Double = Math.Min(LenMM, WidMM)
+
+    If MaxDimMM <= 0 Then Return 0.25
+
+    Dim RawScale As Double = Math.Min( _
+        BendDrawingConfig.TargetFlatWidthMM / MaxDimMM, _
+        If(MinDimMM > 0, BendDrawingConfig.TargetFlatHeightMM / MinDimMM, 1.0))
+
+    Dim StandardScales As Double() = {1.0, 0.5, 0.25, 0.2, 0.1, 0.05, 0.04, 0.025, 0.02, 0.01}
+    For Each S As Double In StandardScales
+        If S <= RawScale Then Return S
+    Next
+    Return 0.01
+End Function
+
+
+' ============================================================
+' HELPER 4: OFFSET BEND NOTE SLIGHTLY OFF DASHED LINE
+' ============================================================
+Sub NudgeNotePerpendicularToCurve(Note As Inventor.BendNote, Curve As Inventor.DrawingCurve, OffsetCM As Double)
+    Try
+        If Curve.StartPoint Is Nothing OrElse Curve.EndPoint Is Nothing Then Exit Sub
+        Dim Dx As Double = Curve.EndPoint.X - Curve.StartPoint.X
+        Dim Dy As Double = Curve.EndPoint.Y - Curve.StartPoint.Y
+        Dim Len As Double = Math.Sqrt((Dx * Dx) + (Dy * Dy))
+        If Len < 0.0001 Then Exit Sub
+
+        Dim Nx As Double = -Dy / Len
+        Dim Ny As Double = Dx / Len
+        Dim Pos As Inventor.Point2d = Note.Position
+        Note.Position = ThisApplication.TransientGeometry.CreatePoint2d(Pos.X + (Nx * OffsetCM), Pos.Y + (Ny * OffsetCM))
+    Catch
+    End Try
+End Sub
