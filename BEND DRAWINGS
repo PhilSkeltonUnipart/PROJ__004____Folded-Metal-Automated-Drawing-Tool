@@ -2,13 +2,13 @@ Option Explicit On
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.3.0
+' V0.4.0
 '
 ' Generates 5-view A3 bend drawings with:
-'   - Flat Pattern view with sequential Bend IDs (1, 2, 3...)
+'   - Flat Pattern view with native inline Bend Notes
+'     (Direction, Angle & Inner Radius) above each bend line
 '   - Folded Front, Plan, Right Side (material-thickness locked),
 '     and Shaded Metal Isometric views
-'   - Docked Bend Table flush to bottom border & title block
 '   - Crisp 0.18 mm / 0.13 mm line weights + DWG & PDF export
 ' ============================================================
 
@@ -22,7 +22,7 @@ Class BendDrawingConfig
         "0000-XXX-XX00-00", _
         "00000-XXX-XX00-00", _
         "0000-XX00-00", _
-		"00000-XX000-00XX", _
+        "00000-XX000-00XX", _
         "00000-XX00-00"}
 
     Public Shared EnforceNamingConventionInBatch As Boolean = True       ' True = batch mode only processes matching filenames
@@ -35,12 +35,10 @@ Class BendDrawingConfig
     Public Shared OverwriteExistingFiles As Boolean = True
     Public Shared CloseDrawingsInBatchMode As Boolean = True            ' Prevents RAM buildup on large assemblies
 
-    ' --- View, Bend Callout & Bend Table Settings ---
+    ' --- View & Bend Note Settings ---
     Public Shared ShowBendCenterlines As Boolean = True
-    Public Shared ShowBendIDsOnFlatPattern As Boolean = True            ' True = places numbered Bend ID (1, 2, 3...) on each bend line
-    Public Shared AddFullBendNotesOnFlatPattern As Boolean = False      ' False = keeps Flat Pattern clean (full details are in the Bend Table)
-    Public Shared AddBendTable As Boolean = True                        ' True = builds & docks Bend Table flush to bottom border & title block
-    Public Shared OffsetFromBendLineMM As Double = 1.5
+    Public Shared AddFlatPatternBendNotes As Boolean = True             ' True = places native Bend Notes (Direction, Angle, Radius) above bend lines
+    Public Shared OffsetFromBendLineMM As Double = 1.5                  ' Clearance above dashed bend centerline (mm)
     Public Shared TargetFlatWidthMM As Double = 185.0
     Public Shared TargetFlatHeightMM As Double = 55.0
 
@@ -350,10 +348,22 @@ Function GenerateSingleBendDrawing( _
             Inventor.DrawingViewStyleEnum.kShadedDrawingViewStyle, _
             "", Nothing, FoldedOptions)
 
-        ' 4. Add Bend IDs on Flat Pattern + Build & Dock Bend Table to bottom border & title block
-        CurrentStep = "4. AddBendIDsAndBendTable"
-        DrawDoc.Update2(True)
-        AddBendIDsAndDockedTable(PartDoc, DrawDoc, Sheet, FlatView)
+        ' 4. Add native inline Bend Notes positioned cleanly above each bend centerline
+        If BendDrawingConfig.AddFlatPatternBendNotes Then
+            CurrentStep = "4. AddBendNotes"
+            DrawDoc.Update2(True)
+            Dim OffsetCM As Double = DrawDoc.UnitsOfMeasure.ConvertUnits(BendDrawingConfig.OffsetFromBendLineMM, "mm", "cm")
+            For Each Curve As Inventor.DrawingCurve In FlatView.DrawingCurves
+                If Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendUpEdge OrElse _
+                   Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendDownEdge Then
+
+                    Dim Note As Inventor.BendNote = Sheet.DrawingNotes.BendNotes.Add(Curve)
+                    If OffsetCM <> 0 Then
+                        NudgeNotePerpendicularToCurve(Note, Curve, OffsetCM)
+                    End If
+                End If
+            Next
+        End If
 
         ' 5. Add Flat Pattern blank & bend dimensions
         CurrentStep = "5. AddFlatPatternDimensions"
@@ -429,200 +439,6 @@ Function GetOrCreateOutputFolder(BaseFolder As String) As String
     End If
     Return TargetFolder
 End Function
-
-
-' ============================================================
-' HELPER 7: BEND ID CALLOUTS ON FLAT PATTERN + DOCKED BEND TABLE
-' ============================================================
-Class BendRowInfo
-    Public BendID As String
-    Public Direction As String
-    Public AngleText As String
-    Public RadiusText As String
-    Public SortY As Double
-    Public SortX As Double
-    Public Curve As Inventor.DrawingCurve
-End Class
-
-Sub AddBendIDsAndDockedTable( _
-    PartDoc As Inventor.PartDocument, _
-    DrawDoc As Inventor.DrawingDocument, _
-    Sheet As Inventor.Sheet, _
-    FlatView As Inventor.DrawingView)
-
-    Dim TG As Inventor.TransientGeometry = ThisApplication.TransientGeometry
-    Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
-    Dim FP As Inventor.FlatPattern = SMDef.FlatPattern
-    Dim OffsetCM As Double = DrawDoc.UnitsOfMeasure.ConvertUnits(BendDrawingConfig.OffsetFromBendLineMM, "mm", "cm")
-
-    ' 1. Collect all bend curves on FlatView and match each to its FlatBendResult
-    Dim BendRows As New System.Collections.Generic.List(Of BendRowInfo)
-
-    For Each Curve As Inventor.DrawingCurve In FlatView.DrawingCurves
-        If Curve.EdgeType <> Inventor.DrawingEdgeTypeEnum.kBendUpEdge AndAlso _
-           Curve.EdgeType <> Inventor.DrawingEdgeTypeEnum.kBendDownEdge Then
-            Continue For
-        End If
-
-        Dim DirStr As String = If(Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendUpEdge, "UP", "DOWN")
-        Dim AngleDeg As Double = 90.0
-        Dim RadiusMM As Double = PartDoc.UnitsOfMeasure.ConvertUnits(SMDef.BendRadius.Value, "cm", "mm")
-
-        ' Match DrawingCurve to its FlatBendResult by comparing bend line midpoint in sheet space
-        Try
-            Dim CurveMid2d As Inventor.Point2d = Curve.MidPoint
-            If CurveMid2d IsNot Nothing Then
-                Dim BestDist As Double = Double.MaxValue
-                Dim BestRes As Inventor.FlatBendResult = Nothing
-
-                For Each Res As Inventor.FlatBendResult In FP.FlatBendResults
-                    If Res Is Nothing OrElse Res.Edge Is Nothing Then Continue For
-                    Dim Eval As Inventor.CurveEvaluator = Res.Edge.Evaluator
-                    Dim MinP As Double = 0, MaxP As Double = 0
-                    Eval.GetParamExtents(MinP, MaxP)
-                    Dim MidPts() As Double = {}
-                    Eval.GetPointAtParam(New Double() {(MinP + MaxP) / 2.0}, MidPts)
-
-                    Dim ModelMidPt As Inventor.Point = TG.CreatePoint(MidPts(0), MidPts(1), MidPts(2))
-                    Dim SheetMidPt As Inventor.Point2d = FlatView.ModelToSheetSpace(ModelMidPt)
-                    Dim Dist As Double = CurveMid2d.DistanceTo(SheetMidPt)
-
-                    If Dist < BestDist Then
-                        BestDist = Dist
-                        BestRes = Res
-                    End If
-                Next
-
-                If BestRes IsNot Nothing AndAlso BestDist < 0.25 Then
-                    DirStr = If(BestRes.IsDirectionUp, "UP", "DOWN")
-                    AngleDeg = BestRes.Angle * (180.0 / Math.PI)
-                    RadiusMM = PartDoc.UnitsOfMeasure.ConvertUnits(BestRes.InnerRadius, "cm", "mm")
-                End If
-            End If
-        Catch
-        End Try
-
-        Dim MidX As Double = If(Curve.StartPoint IsNot Nothing AndAlso Curve.EndPoint IsNot Nothing, (Curve.StartPoint.X + Curve.EndPoint.X) / 2.0, 0)
-        Dim MidY As Double = If(Curve.StartPoint IsNot Nothing AndAlso Curve.EndPoint IsNot Nothing, (Curve.StartPoint.Y + Curve.EndPoint.Y) / 2.0, 0)
-
-        Dim Row As New BendRowInfo With { _
-            .Direction = DirStr, _
-            .AngleText = Math.Round(AngleDeg, 1).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture), _
-            .RadiusText = Math.Round(RadiusMM, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture), _
-            .SortY = MidY, _
-            .SortX = MidX, _
-            .Curve = Curve}
-        BendRows.Add(Row)
-    Next
-
-    If BendRows.Count = 0 Then Exit Sub
-
-    ' 2. Sort bends top-to-bottom, then left-to-right, and assign sequential Bend IDs (1, 2, 3...)
-    BendRows.Sort(Function(a, b)
-                      If Math.Abs(a.SortY - b.SortY) > 0.05 Then
-                          Return b.SortY.CompareTo(a.SortY)
-                      Else
-                          Return a.SortX.CompareTo(b.SortX)
-                      End If
-                  End Function)
-
-    For i As Integer = 0 To BendRows.Count - 1
-        BendRows(i).BendID = (i + 1).ToString()
-
-        If BendDrawingConfig.AddFullBendNotesOnFlatPattern Then
-            ' Full native BendNote (UP 90° R3)
-            Dim BNote As Inventor.BendNote = Sheet.DrawingNotes.BendNotes.Add(BendRows(i).Curve)
-            If OffsetCM <> 0 Then NudgeNotePerpendicularToCurve(BNote, BendRows(i).Curve, OffsetCM)
-		ElseIf BendDrawingConfig.ShowBendIDsOnFlatPattern Then
-            ' Match the exact TextStyle used by dimensions/bend notes in UCT-A3-Folded.dwg
-            Dim TargetTextStyle As Inventor.TextStyle = Nothing
-            Try
-                TargetTextStyle = DrawDoc.StylesManager.ActiveStandardStyle.ActiveObjectDefaults.BendNoteStyle.TextStyle
-            Catch
-                Try
-                    TargetTextStyle = DrawDoc.StylesManager.ActiveStandardStyle.ActiveObjectDefaults.LinearDimensionStyle.TextStyle
-                Catch
-                End Try
-            End Try
-
-            Dim C As Inventor.DrawingCurve = BendRows(i).Curve
-            If C.StartPoint IsNot Nothing AndAlso C.EndPoint IsNot Nothing Then
-                Dim Dx As Double = C.EndPoint.X - C.StartPoint.X
-                Dim Dy As Double = C.EndPoint.Y - C.StartPoint.Y
-                Dim Len As Double = Math.Sqrt((Dx * Dx) + (Dy * Dy))
-                Dim Nx As Double = If(Len > 0.0001, -Dy / Len, 0)
-                Dim Ny As Double = If(Len > 0.0001, Dx / Len, 1)
-
-                ' Ensure normal always points UP (+Y) for horizontal bends or LEFT (-X) for vertical bends
-                If Math.Abs(Ny) >= Math.Abs(Nx) AndAlso Ny < 0 Then
-                    Nx = -Nx : Ny = -Ny
-                ElseIf Math.Abs(Nx) > Math.Abs(Ny) AndAlso Nx > 0 Then
-                    Nx = -Nx : Ny = -Ny
-                End If
-
-                ' Clear gap above the dashed bend centerline
-                Dim ClearOffsetCM As Double = OffsetCM + 0.14
-                Dim NotePt As Inventor.Point2d = TG.CreatePoint2d( _
-                    BendRows(i).SortX + (Nx * ClearOffsetCM), _
-                    BendRows(i).SortY + (Ny * ClearOffsetCM))
-
-				Dim NoteText As String = "Bend " & BendRows(i).BendID
-                Dim GNote As Inventor.GeneralNote = Sheet.DrawingNotes.GeneralNotes.AddFitted(NotePt, NoteText)
-                If TargetTextStyle IsNot Nothing Then
-                    GNote.TextStyle = TargetTextStyle
-                End If
-                GNote.HorizontalJustification = Inventor.HorizontalTextAlignmentEnum.kAlignTextCenter
-                GNote.VerticalJustification = Inventor.VerticalTextAlignmentEnum.kAlignTextLower
-            End If
-        End If
-    Next
-
-    ' 3. Build CustomTable and dock bottom-right corner flush onto bottom border & title block
-    If BendDrawingConfig.AddBendTable Then
-        Dim NumCols As Integer = 4
-        Dim NumRows As Integer = BendRows.Count
-        Dim Headers() As String = {"BEND ID", "BEND DIRECTION", "BEND ANGLE", "BEND RADIUS"}
-        Dim Contents((NumRows * NumCols) - 1) As String
-
-        For r As Integer = 0 To NumRows - 1
-            Dim BaseIdx As Integer = r * NumCols
-            Contents(BaseIdx + 0) = BendRows(r).BendID
-            Contents(BaseIdx + 1) = BendRows(r).Direction
-            Contents(BaseIdx + 2) = BendRows(r).AngleText
-            Contents(BaseIdx + 3) = BendRows(r).RadiusText
-        Next
-
-        Dim ColWidths() As Double = {2.1, 3.6, 2.8, 2.9}
-        Dim InitPt As Inventor.Point2d = TG.CreatePoint2d(18.0, 8.0)
-        Dim BendTbl As Inventor.CustomTable = Sheet.CustomTables.Add( _
-            "TABLE", InitPt, NumCols, NumRows, Headers, Contents, ColWidths)
-
-        DrawDoc.Update2(True)
-
-        Dim TargetBottomY As Double = 1.0
-        If Sheet.Border IsNot Nothing Then
-            Dim BBox As Inventor.Box2d = Sheet.Border.RangeBox
-            If BBox IsNot Nothing AndAlso BBox.MinPoint.Y > 0.1 Then
-                TargetBottomY = BBox.MinPoint.Y
-            End If
-        End If
-
-		Dim TargetRightX As Double = Sheet.Width - 8.4 ' Butts flush against left edge of Unipart A3 title block
-        If Sheet.TitleBlock IsNot Nothing Then
-            Dim TBBox As Inventor.Box2d = Sheet.TitleBlock.RangeBox
-            If TBBox IsNot Nothing AndAlso TBBox.MinPoint.X > 25.0 AndAlso TBBox.MinPoint.X < Sheet.Width - 2.0 Then
-                TargetRightX = TBBox.MinPoint.X
-            End If
-        End If
-
-        Dim TblBox As Inventor.Box2d = BendTbl.RangeBox
-        Dim DeltaX As Double = TargetRightX - TblBox.MaxPoint.X
-        Dim DeltaY As Double = TargetBottomY - TblBox.MinPoint.Y
-
-        Dim CurPos As Inventor.Point2d = BendTbl.Position
-        BendTbl.Position = TG.CreatePoint2d(CurPos.X + DeltaX, CurPos.Y + DeltaY)
-    End If
-End Sub
 
 
 ' ============================================================
@@ -1109,7 +925,7 @@ End Function
 
 
 ' ============================================================
-' HELPER 4: OFFSET BEND NOTE SLIGHTLY OFF DASHED LINE
+' HELPER 4: OFFSET BEND NOTE CLEANLY ABOVE / LEFT OF BEND LINE
 ' ============================================================
 Sub NudgeNotePerpendicularToCurve(Note As Inventor.BendNote, Curve As Inventor.DrawingCurve, OffsetCM As Double)
     Try
@@ -1121,9 +937,16 @@ Sub NudgeNotePerpendicularToCurve(Note As Inventor.BendNote, Curve As Inventor.D
 
         Dim Nx As Double = -Dy / Len
         Dim Ny As Double = Dx / Len
+
+        ' Always push UP (+Y) for horizontal bend lines or LEFT (-X) for vertical bend lines
+        If Math.Abs(Ny) >= Math.Abs(Nx) AndAlso Ny < 0 Then
+            Nx = -Nx : Ny = -Ny
+        ElseIf Math.Abs(Nx) > Math.Abs(Ny) AndAlso Nx > 0 Then
+            Nx = -Nx : Ny = -Ny
+        End If
+
         Dim Pos As Inventor.Point2d = Note.Position
         Note.Position = ThisApplication.TransientGeometry.CreatePoint2d(Pos.X + (Nx * OffsetCM), Pos.Y + (Ny * OffsetCM))
     Catch
     End Try
 End Sub
-
