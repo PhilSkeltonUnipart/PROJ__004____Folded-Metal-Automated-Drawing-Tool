@@ -1,12 +1,9 @@
 Option Explicit On
-
 AddReference "System.Windows.Forms"
 AddReference "System.Drawing"
 
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
-'
-' V0.6.0
 '
 ' Generates 5-view A3 bend drawings with:
 '   - Startup iProperty dialog to batch-populate standard and
@@ -1269,7 +1266,7 @@ End Sub
 
 
 ' ============================================================
-' STARTUP WINDOWS FORM POP-UP (NATIVE ARTIFAKT ELEMENT STYLING)
+' STARTUP WINDOWS FORM POP-UP (DPI-AWARE TABLE LAYOUT)
 ' ============================================================
 Public Class BendPackPropertyForm
     Inherits System.Windows.Forms.Form
@@ -1347,8 +1344,8 @@ Public Class BendPackPropertyForm
         initMaterial As String, initRevision As String, initDrawnBy As String, _
         initTitle As String, initExtraName As String, initExtraVal As String)
 
-        Dim uiFont As New System.Drawing.Font("Artifakt Element", 9.25F, System.Drawing.FontStyle.Regular)
-        Dim boldFont As New System.Drawing.Font("Artifakt Element", 9.25F, System.Drawing.FontStyle.Bold)
+        Dim uiFont As New System.Drawing.Font("Artifakt Element", 9.0F, System.Drawing.FontStyle.Regular)
+        Dim boldFont As New System.Drawing.Font("Artifakt Element", 9.0F, System.Drawing.FontStyle.Bold)
 
         Me.Text = "Bend Drawing Pack - Sync Part & Drawing iProperties"
         Me.FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog
@@ -1358,38 +1355,39 @@ Public Class BendPackPropertyForm
         Me.TopMost = True
         Me.BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
         Me.Font = uiFont
-        Me.ClientSize = New System.Drawing.Size(490, 415)
+        Me.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi
+        Me.AutoSize = True
+        Me.AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink
+        Me.Padding = New System.Windows.Forms.Padding(16)
 
-        Dim lblX As Integer = 18
-        Dim ctrlX As Integer = 160
-        Dim ctrlW As Integer = 310
-        Dim y As Integer = 18
-        Dim rowStep As Integer = 36
+        Dim grid As New System.Windows.Forms.TableLayoutPanel()
+        With grid
+            .ColumnCount = 2
+            .RowCount = 9
+            .AutoSize = True
+            .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Absolute, 360))
+        End With
 
-        ' 1. Client
-        Me.Controls.Add(MakeLabel("Client:", lblX, y + 3, boldFont))
-        txtClient = MakeTextBox(ctrlX, y, ctrlW, initClient)
-        Me.Controls.Add(txtClient)
-        y += rowStep
+        ' Row 0: Client
+        txtClient = MakeTextBox(initClient)
+        AddFormRow(grid, 0, "Client:", txtClient, boldFont)
 
-        ' 2. Project Number
-        Me.Controls.Add(MakeLabel("Project Number:", lblX, y + 3, boldFont))
-        txtProjNum = MakeTextBox(ctrlX, y, ctrlW, initProjNum)
-        Me.Controls.Add(txtProjNum)
-        y += rowStep
+        ' Row 1: Project Number
+        txtProjNum = MakeTextBox(initProjNum)
+        AddFormRow(grid, 1, "Project Number:", txtProjNum, boldFont)
 
-        ' 3. Project Name
-        Me.Controls.Add(MakeLabel("Project Name:", lblX, y + 3, boldFont))
-        txtProjName = MakeTextBox(ctrlX, y, ctrlW, initProjName)
-        Me.Controls.Add(txtProjName)
-        y += rowStep
+        ' Row 2: Project Name
+        txtProjName = MakeTextBox(initProjName)
+        AddFormRow(grid, 2, "Project Name:", txtProjName, boldFont)
 
-        ' 4. Material (Custom iProperty)
-        Me.Controls.Add(MakeLabel("Material (Custom):", lblX, y + 3, boldFont))
+        ' Row 3: Material (Custom)
         cmbMaterial = New System.Windows.Forms.ComboBox()
         With cmbMaterial
-            .Location = New System.Drawing.Point(ctrlX, y)
-            .Size = New System.Drawing.Size(ctrlW, 24)
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .Margin = New System.Windows.Forms.Padding(8, 4, 0, 4)
             .DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDown
             .Items.AddRange(New Object() { _
                 "Stainless Steel 304", _
@@ -1401,66 +1399,99 @@ Public Class BendPackPropertyForm
                 "Galvanised Steel"})
             .Text = initMaterial
         End With
-        Me.Controls.Add(cmbMaterial)
-        y += rowStep
+        AddFormRow(grid, 3, "Material (Custom):", cmbMaterial, boldFont)
 
-        ' 5. Revision & Drawn By (Side by side)
-        Me.Controls.Add(MakeLabel("Revision / Drawn By:", lblX, y + 3, boldFont))
-        txtRevision = MakeTextBox(ctrlX, y, 75, initRevision)
-        txtDrawnBy = MakeTextBox(ctrlX + 85, y, ctrlW - 85, initDrawnBy)
-        Me.Controls.Add(txtRevision)
-        Me.Controls.Add(txtDrawnBy)
-        y += rowStep
+        ' Row 4: Revision & Drawn By (Split sub-grid)
+        Dim revDrawnPanel As New System.Windows.Forms.TableLayoutPanel()
+        With revDrawnPanel
+            .ColumnCount = 2
+            .RowCount = 1
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .AutoSize = True
+            .Margin = New System.Windows.Forms.Padding(8, 4, 0, 4)
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Absolute, 80))
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+        End With
+        txtRevision = MakeTextBox(initRevision)
+        txtRevision.Margin = New System.Windows.Forms.Padding(0, 0, 8, 0)
+        txtDrawnBy = MakeTextBox(initDrawnBy)
+        txtDrawnBy.Margin = New System.Windows.Forms.Padding(0)
+        revDrawnPanel.Controls.Add(txtRevision, 0, 0)
+        revDrawnPanel.Controls.Add(txtDrawnBy, 1, 0)
+        AddFormRow(grid, 4, "Revision / Drawn By:", revDrawnPanel, boldFont)
 
-        ' 6. Drawing Type Selector
-        Me.Controls.Add(MakeLabel("Drawing Type:", lblX, y + 3, boldFont))
+        ' Row 5: Drawing Type
         cmbDrawingType = New System.Windows.Forms.ComboBox()
         With cmbDrawingType
-            .Location = New System.Drawing.Point(ctrlX, y)
-            .Size = New System.Drawing.Size(ctrlW, 24)
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .Margin = New System.Windows.Forms.Padding(8, 4, 0, 4)
             .DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList
             For Each k As String In BendDrawingConfig.DrawingTypeTemplates.Keys
                 .Items.Add(k)
             Next
         End With
-        Me.Controls.Add(cmbDrawingType)
-        y += rowStep
+        AddFormRow(grid, 5, "Drawing Type:", cmbDrawingType, boldFont)
 
-        ' 7. Dynamic Drawing Title
-        Me.Controls.Add(MakeLabel("Drawing Title:", lblX, y + 3, boldFont))
-        txtTitle = MakeTextBox(ctrlX, y, ctrlW, initTitle)
-        Me.Controls.Add(txtTitle)
-        y += rowStep
+        ' Row 6: Drawing Title
+        txtTitle = MakeTextBox(initTitle)
+        AddFormRow(grid, 6, "Drawing Title:", txtTitle, boldFont)
 
-        ' 8. Additional Custom iProperty (Name + Value)
-        Me.Controls.Add(MakeLabel("Custom Property:", lblX, y + 3, boldFont))
-        txtExtraName = MakeTextBox(ctrlX, y, 120, initExtraName)
-        txtExtraVal = MakeTextBox(ctrlX + 128, y, ctrlW - 128, initExtraVal)
-        Me.Controls.Add(txtExtraName)
-        Me.Controls.Add(txtExtraVal)
-        y += 48
+        ' Row 7: Additional Custom iProperty (Name + Value split sub-grid)
+        Dim customPanel As New System.Windows.Forms.TableLayoutPanel()
+        With customPanel
+            .ColumnCount = 2
+            .RowCount = 1
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .AutoSize = True
+            .Margin = New System.Windows.Forms.Padding(8, 4, 0, 4)
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Absolute, 130))
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+        End With
+        txtExtraName = MakeTextBox(initExtraName)
+        txtExtraName.Margin = New System.Windows.Forms.Padding(0, 0, 8, 0)
+        txtExtraVal = MakeTextBox(initExtraVal)
+        txtExtraVal.Margin = New System.Windows.Forms.Padding(0)
+        customPanel.Controls.Add(txtExtraName, 0, 0)
+        customPanel.Controls.Add(txtExtraVal, 1, 0)
+        AddFormRow(grid, 7, "Custom Property:", customPanel, boldFont)
 
-        ' Buttons
-        btnRun = New System.Windows.Forms.Button()
-        With btnRun
-            .Text = "Sync & Generate Drawings"
-            .FlatStyle = System.Windows.Forms.FlatStyle.System
-            .Size = New System.Drawing.Size(175, 32)
-            .Location = New System.Drawing.Point(ctrlX + ctrlW - 280, y)
-            .DialogResult = System.Windows.Forms.DialogResult.OK
+        ' Row 8: Right-aligned Action Buttons
+        Dim btnPanel As New System.Windows.Forms.FlowLayoutPanel()
+        With btnPanel
+            .FlowDirection = System.Windows.Forms.FlowDirection.RightToLeft
+            .AutoSize = True
+            .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .Margin = New System.Windows.Forms.Padding(0, 14, 0, 0)
         End With
 
         btnCancel = New System.Windows.Forms.Button()
         With btnCancel
             .Text = "Cancel"
             .FlatStyle = System.Windows.Forms.FlatStyle.System
-            .Size = New System.Drawing.Size(95, 32)
-            .Location = New System.Drawing.Point(ctrlX + ctrlW - 95, y)
+            .AutoSize = True
+            .MinimumSize = New System.Drawing.Size(95, 32)
+            .Padding = New System.Windows.Forms.Padding(10, 4, 10, 4)
+            .Margin = New System.Windows.Forms.Padding(8, 0, 0, 0)
             .DialogResult = System.Windows.Forms.DialogResult.Cancel
         End With
 
-        Me.Controls.Add(btnRun)
-        Me.Controls.Add(btnCancel)
+        btnRun = New System.Windows.Forms.Button()
+        With btnRun
+            .Text = "Sync && Generate Drawings"
+            .FlatStyle = System.Windows.Forms.FlatStyle.System
+            .AutoSize = True
+            .MinimumSize = New System.Drawing.Size(195, 32)
+            .Padding = New System.Windows.Forms.Padding(12, 4, 12, 4)
+            .Margin = New System.Windows.Forms.Padding(0)
+            .DialogResult = System.Windows.Forms.DialogResult.OK
+        End With
+
+        btnPanel.Controls.Add(btnCancel)
+        btnPanel.Controls.Add(btnRun)
+        grid.Controls.Add(btnPanel, 1, 8)
+
+        Me.Controls.Add(grid)
         Me.AcceptButton = btnRun
         Me.CancelButton = btnCancel
 
@@ -1476,6 +1507,54 @@ Public Class BendPackPropertyForm
                 txtTitle.Text = initTitle
                 isManualTitleEdit = True
             End If
+        End If
+    End Sub
+
+    Private Sub AddFormRow(grid As System.Windows.Forms.TableLayoutPanel, rowIdx As Integer, labelText As String, ctrl As System.Windows.Forms.Control, f As System.Drawing.Font)
+        grid.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
+        Dim lbl As New System.Windows.Forms.Label()
+        With lbl
+            .Text = labelText
+            .Font = f
+            .ForeColor = System.Drawing.Color.FromArgb(40, 40, 40)
+            .AutoSize = True
+            .Anchor = System.Windows.Forms.AnchorStyles.Left
+            .Margin = New System.Windows.Forms.Padding(0, 6, 8, 6)
+        End With
+        grid.Controls.Add(lbl, 0, rowIdx)
+        grid.Controls.Add(ctrl, 1, rowIdx)
+    End Sub
+
+    Private Sub OnDrawingTypeOrTextChanged(sender As Object, e As System.EventArgs)
+        If sender Is cmbDrawingType Then
+            isManualTitleEdit = False
+        End If
+        If isManualTitleEdit Then Exit Sub
+
+        Dim selectedType As String = CStr(cmbDrawingType.SelectedItem)
+        If String.IsNullOrEmpty(selectedType) Then Exit Sub
+
+        Dim template As String = BendDrawingConfig.DrawingTypeTemplates(selectedType)
+        If String.IsNullOrEmpty(template) Then Exit Sub
+
+        Dim resolved As String = template _
+            .Replace("{PN}", txtProjNum.Text.Trim().ToUpper()) _
+            .Replace("{PNAME}", txtProjName.Text.Trim().ToUpper()) _
+            .Replace("{CLIENT}", txtClient.Text.Trim().ToUpper())
+
+        txtTitle.Text = resolved
+    End Sub
+
+    Private Function MakeTextBox(initVal As String) As System.Windows.Forms.TextBox
+        Dim tb As New System.Windows.Forms.TextBox()
+        With tb
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .Margin = New System.Windows.Forms.Padding(8, 4, 0, 4)
+            .Text = initVal
+        End With
+        Return tb
+    End Function
+End Class
         End If
     End Sub
 
