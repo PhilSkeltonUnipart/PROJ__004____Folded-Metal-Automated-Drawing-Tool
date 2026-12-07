@@ -5,6 +5,8 @@ AddReference "System.Drawing"
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
+' V0.6.2
+'
 ' Generates 5-view A3 bend drawings with:
 '   - Startup iProperty dialog to batch-populate standard and
 '     custom iProperties across all processed parts & drawings
@@ -460,7 +462,7 @@ Function GenerateSingleBendDrawing( _
             End Try
         End If
 
-        ' 1. Orient Flat Pattern so majority of bends are UP
+        ' 1. Orient Flat Pattern so majority of bends are UP (safely skips if locked)
         CurrentStep = "1. OrientFlatPatternMajorityUp"
         OrientFlatPatternMajorityUp(PartDoc)
 
@@ -1186,28 +1188,31 @@ End Sub
 ' HELPER 2: ORIENT FLAT PATTERN MAJORITY BENDS UP
 ' ============================================================
 Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument)
-    Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
-    If Not SMDef.HasFlatPattern Then
-        SMDef.Unfold()
-    End If
+    Try
+        Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+        If Not SMDef.HasFlatPattern Then
+            SMDef.Unfold()
+        End If
 
-    Dim FP As Inventor.FlatPattern = SMDef.FlatPattern
-    Dim UpCount As Integer = 0
-    Dim DownCount As Integer = 0
+        Dim FP As Inventor.FlatPattern = SMDef.FlatPattern
+        Dim UpCount As Integer = 0
+        Dim DownCount As Integer = 0
 
-    For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendUpFlatPatternEdge, True)
-        UpCount += 1
-    Next
-    For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendDownFlatPatternEdge, True)
-        DownCount += 1
-    Next
+        For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendUpFlatPatternEdge, True)
+            UpCount += 1
+        Next
+        For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendDownFlatPatternEdge, True)
+            DownCount += 1
+        Next
 
-    If DownCount > UpCount Then
-        FP.FlipBaseFace()
-        PartDoc.Update2(True)
-    End If
+        If DownCount > UpCount Then
+            FP.FlipBaseFace()
+            PartDoc.Update2(True)
+        End If
 
-    Try : FP.ExitEdit() : Catch : End Try
+        Try : FP.ExitEdit() : Catch : End Try
+    Catch
+    End Try
 End Sub
 
 
@@ -1552,47 +1557,6 @@ Public Class BendPackPropertyForm
             .Margin = New System.Windows.Forms.Padding(8, 4, 0, 4)
             .Text = initVal
         End With
-        Return tb
-    End Function
-End Class
-        End If
-    End Sub
-
-    Private Sub OnDrawingTypeOrTextChanged(sender As Object, e As System.EventArgs)
-        If sender Is cmbDrawingType Then
-            isManualTitleEdit = False
-        End If
-        If isManualTitleEdit Then Exit Sub
-
-        Dim selectedType As String = CStr(cmbDrawingType.SelectedItem)
-        If String.IsNullOrEmpty(selectedType) Then Exit Sub
-
-        Dim template As String = BendDrawingConfig.DrawingTypeTemplates(selectedType)
-        If String.IsNullOrEmpty(template) Then Exit Sub
-
-        Dim resolved As String = template _
-            .Replace("{PN}", txtProjNum.Text.Trim().ToUpper()) _
-            .Replace("{PNAME}", txtProjName.Text.Trim().ToUpper()) _
-            .Replace("{CLIENT}", txtClient.Text.Trim().ToUpper())
-
-        txtTitle.Text = resolved
-    End Sub
-
-    Private Function MakeLabel(text As String, x As Integer, y As Integer, f As System.Drawing.Font) As System.Windows.Forms.Label
-        Dim l As New System.Windows.Forms.Label()
-        l.Text = text
-        l.Font = f
-        l.ForeColor = System.Drawing.Color.FromArgb(40, 40, 40)
-        l.Location = New System.Drawing.Point(x, y)
-        l.AutoSize = True
-        Return l
-    End Function
-
-    Private Function MakeTextBox(x As Integer, y As Integer, w As Integer, initVal As String) As System.Windows.Forms.TextBox
-        Dim tb As New System.Windows.Forms.TextBox()
-        tb.Location = New System.Drawing.Point(x, y)
-        tb.Size = New System.Drawing.Size(w, 24)
-        tb.Text = initVal
         Return tb
     End Function
 End Class
