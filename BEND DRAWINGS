@@ -5,7 +5,7 @@ AddReference "System.Drawing"
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.6.2
+' V0.6.3
 '
 ' Generates 5-view A3 bend drawings with:
 '   - Startup iProperty dialog to batch-populate standard and
@@ -901,9 +901,9 @@ Sub AddRightSideViewDimensions( _
     End Try
 End Sub
 
-
 ' ============================================================
 ' HELPER 5: FLAT PATTERN BLANK, EDGE-TO-BEND & WEB DIMENSIONS
+'           (SNAPS TO TRUE ARC QUADRANT TANGENTS & LINE TIPS)
 ' ============================================================
 Sub AddFlatPatternDimensions( _
     DrawDoc As Inventor.DrawingDocument, _
@@ -927,33 +927,75 @@ Sub AddFlatPatternDimensions( _
         Dim TopmostCurve As Inventor.DrawingCurve = Nothing
         Dim BottommostCurve As Inventor.DrawingCurve = Nothing
 
+        Dim LeftmostPt As Inventor.Point2d = Nothing
+        Dim RightmostPt As Inventor.Point2d = Nothing
+        Dim TopmostPt As Inventor.Point2d = Nothing
+        Dim BottommostPt As Inventor.Point2d = Nothing
+
         Dim MinX As Double = Double.MaxValue, MaxX As Double = Double.MinValue
         Dim MaxY As Double = Double.MinValue, MinY As Double = Double.MaxValue
 
         Dim BendCurves As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
 
         For Each Curve As Inventor.DrawingCurve In FlatView.DrawingCurves
-            If Curve.StartPoint Is Nothing OrElse Curve.EndPoint Is Nothing Then Continue For
-
             If Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendUpEdge OrElse _
                Curve.EdgeType = Inventor.DrawingEdgeTypeEnum.kBendDownEdge Then
-                BendCurves.Add(Curve)
+                If Curve.StartPoint IsNot Nothing AndAlso Curve.EndPoint IsNot Nothing Then
+                    BendCurves.Add(Curve)
+                End If
                 Continue For
             End If
 
-            If Curve.CurveType = Inventor.CurveTypeEnum.kLineSegmentCurve Then
-                Dim Dx As Double = Math.Abs(Curve.EndPoint.X - Curve.StartPoint.X)
-                Dim Dy As Double = Math.Abs(Curve.EndPoint.Y - Curve.StartPoint.Y)
-                Dim MidX As Double = (Curve.StartPoint.X + Curve.EndPoint.X) / 2.0
-                Dim MidY As Double = (Curve.StartPoint.Y + Curve.EndPoint.Y) / 2.0
+            Dim CMinX As Double = Double.MaxValue, CMaxX As Double = Double.MinValue
+            Dim CMinY As Double = Double.MaxValue, CMaxY As Double = Double.MinValue
+            Dim GotBounds As Boolean = False
 
-                If Dy > Dx Then
-                    If MidX < MinX Then MinX = MidX : LeftmostCurve = Curve
-                    If MidX > MaxX Then MaxX = MidX : RightmostCurve = Curve
-                ElseIf Dx > Dy Then
-                    If MidY > MaxY Then MaxY = MidY : TopmostCurve = Curve
-                    If MidY < MinY Then MinY = MidY : BottommostCurve = Curve
+            Try
+                If Curve.Evaluator2D IsNot Nothing Then
+                    Dim RBox As Inventor.Box2d = Curve.Evaluator2D.RangeBox
+                    If RBox IsNot Nothing Then
+                        CMinX = RBox.MinPoint.X
+                        CMaxX = RBox.MaxPoint.X
+                        CMinY = RBox.MinPoint.Y
+                        CMaxY = RBox.MaxPoint.Y
+                        GotBounds = True
+                    End If
                 End If
+            Catch
+            End Try
+
+            If Not GotBounds AndAlso Curve.StartPoint IsNot Nothing AndAlso Curve.EndPoint IsNot Nothing Then
+                CMinX = Math.Min(Curve.StartPoint.X, Curve.EndPoint.X)
+                CMaxX = Math.Max(Curve.StartPoint.X, Curve.EndPoint.X)
+                CMinY = Math.Min(Curve.StartPoint.Y, Curve.EndPoint.Y)
+                CMaxY = Math.Max(Curve.StartPoint.Y, Curve.EndPoint.Y)
+                GotBounds = True
+            End If
+
+            If Not GotBounds Then Continue For
+
+            Dim CMidY As Double = (CMinY + CMaxY) / 2.0
+            Dim CMidX As Double = (CMinX + CMaxX) / 2.0
+
+            If CMinX < MinX Then
+                MinX = CMinX
+                LeftmostCurve = Curve
+                LeftmostPt = TG.CreatePoint2d(CMinX, CMidY)
+            End If
+            If CMaxX > MaxX Then
+                MaxX = CMaxX
+                RightmostCurve = Curve
+                RightmostPt = TG.CreatePoint2d(CMaxX, CMidY)
+            End If
+            If CMaxY > MaxY Then
+                MaxY = CMaxY
+                TopmostCurve = Curve
+                TopmostPt = TG.CreatePoint2d(CMidX, CMaxY)
+            End If
+            If CMinY < MinY Then
+                MinY = CMinY
+                BottommostCurve = Curve
+                BottommostPt = TG.CreatePoint2d(CMidX, CMinY)
             End If
         Next
 
@@ -962,15 +1004,15 @@ Sub AddFlatPatternDimensions( _
 
         If BendDrawingConfig.AddOverallBlankDimensions Then
             If LeftmostCurve IsNot Nothing AndAlso RightmostCurve IsNot Nothing Then
-                Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftmostCurve)
-                Dim IntentR As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightmostCurve)
+                Dim IntentL As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, LeftmostCurve, LeftmostPt, "LEFT")
+                Dim IntentR As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, RightmostCurve, RightmostPt, "RIGHT")
                 Dim TextPtX As Inventor.Point2d = TG.CreatePoint2d(ViewMidX, ViewTop + (StepCM * 1.6))
                 GenDims.AddLinear(TextPtX, IntentL, IntentR, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
             End If
 
             If TopmostCurve IsNot Nothing AndAlso BottommostCurve IsNot Nothing Then
-                Dim IntentT As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopmostCurve)
-                Dim IntentB As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottommostCurve)
+                Dim IntentT As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, TopmostCurve, TopmostPt, "TOP")
+                Dim IntentB As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, BottommostCurve, BottommostPt, "BOTTOM")
                 Dim TextPtY As Inventor.Point2d = TG.CreatePoint2d(ViewLeft - (StepCM * 1.6), ViewMidY)
                 GenDims.AddLinear(TextPtY, IntentT, IntentB, Inventor.DimensionTypeEnum.kVerticalDimensionType)
             End If
@@ -999,12 +1041,12 @@ Sub AddFlatPatternDimensions( _
                     Dim DistToBottom As Double = Math.Abs(BMidY - MinY)
 
                     If DistToTop <= DistToBottom AndAlso TopmostCurve IsNot Nothing Then
-                        Dim TopIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopmostCurve)
+                        Dim TopIntent As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, TopmostCurve, TopmostPt, "TOP")
                         Dim DimX As Double = ViewRight + (StepCM * RightOffsetCount)
                         Dim DimY As Double = (MaxY + BMidY) / 2.0
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), TopIntent, BendIntent, Inventor.DimensionTypeEnum.kVerticalDimensionType)
                     ElseIf BottommostCurve IsNot Nothing Then
-                        Dim BotIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottommostCurve)
+                        Dim BotIntent As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, BottommostCurve, BottommostPt, "BOTTOM")
                         Dim DimX As Double = ViewRight + (StepCM * RightOffsetCount)
                         Dim DimY As Double = (BMidY + MinY) / 2.0
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), BotIntent, BendIntent, Inventor.DimensionTypeEnum.kVerticalDimensionType)
@@ -1026,12 +1068,12 @@ Sub AddFlatPatternDimensions( _
                     Dim DistToRight As Double = Math.Abs(MaxX - BMidX)
 
                     If DistToLeft <= DistToRight AndAlso LeftmostCurve IsNot Nothing Then
-                        Dim LeftIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftmostCurve)
+                        Dim LeftIntent As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, LeftmostCurve, LeftmostPt, "LEFT")
                         Dim DimX As Double = (MinX + BMidX) / 2.0
                         Dim DimY As Double = ViewBottom - (StepCM * BottomOffsetCount)
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), LeftIntent, BendIntent, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
                     ElseIf RightmostCurve IsNot Nothing Then
-                        Dim RightIntent As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightmostCurve)
+                        Dim RightIntent As Inventor.GeometryIntent = CreateExtremeIntent(Sheet, RightmostCurve, RightmostPt, "RIGHT")
                         Dim DimX As Double = (BMidX + MaxX) / 2.0
                         Dim DimY As Double = ViewBottom - (StepCM * BottomOffsetCount)
                         GenDims.AddLinear(TG.CreatePoint2d(DimX, DimY), RightIntent, BendIntent, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
@@ -1080,6 +1122,49 @@ Sub AddFlatPatternDimensions( _
     End Try
 End Sub
 
+Function CreateExtremeIntent(Sheet As Inventor.Sheet, Curve As Inventor.DrawingCurve, NearPt As Inventor.Point2d, Side As String) As Inventor.GeometryIntent
+    ' For circular arcs/circles/ellipses, explicitly bind to the outer tangent quadrant enum
+    ' so Inventor snaps to the tangent extremity rather than the arc center point
+    If Curve.CurveType = Inventor.CurveTypeEnum.kCircularArcCurve OrElse _
+       Curve.CurveType = Inventor.CurveTypeEnum.kCircleCurve OrElse _
+       Curve.CurveType = Inventor.CurveTypeEnum.kEllipticalArcCurve OrElse _
+       Curve.CurveType = Inventor.CurveTypeEnum.kEllipseFullCurve Then
+        Try
+            Select Case Side.ToUpperInvariant()
+                Case "LEFT"
+                    Return Sheet.CreateGeometryIntent(Curve, Inventor.PointIntentEnum.kCircularLeftPointIntent)
+                Case "RIGHT"
+                    Return Sheet.CreateGeometryIntent(Curve, Inventor.PointIntentEnum.kCircularRightPointIntent)
+                Case "TOP"
+                    Return Sheet.CreateGeometryIntent(Curve, Inventor.PointIntentEnum.kCircularTopPointIntent)
+                Case "BOTTOM"
+                    Return Sheet.CreateGeometryIntent(Curve, Inventor.PointIntentEnum.kCircularBottomPointIntent)
+            End Select
+        Catch
+        End Try
+    End If
+
+    ' For straight lines / splines, snap to the exact endpoint closest to the extreme coordinate
+    If Curve.StartPoint IsNot Nothing AndAlso Curve.EndPoint IsNot Nothing AndAlso NearPt IsNot Nothing Then
+        Try
+            If Curve.StartPoint.DistanceTo(NearPt) <= Curve.EndPoint.DistanceTo(NearPt) Then
+                Return Sheet.CreateGeometryIntent(Curve, Inventor.PointIntentEnum.kStartPointIntent)
+            Else
+                Return Sheet.CreateGeometryIntent(Curve, Inventor.PointIntentEnum.kEndPointIntent)
+            End If
+        Catch
+        End Try
+    End If
+
+    Try
+        If NearPt IsNot Nothing Then
+            Return Sheet.CreateGeometryIntent(Curve, NearPt)
+        End If
+    Catch
+    End Try
+
+    Return Sheet.CreateGeometryIntent(Curve)
+End Function
 
 ' ============================================================
 ' HELPER 1: LOCK FOLDED FRONT VIEW WITH FLANGES TOWARD VIEWER
