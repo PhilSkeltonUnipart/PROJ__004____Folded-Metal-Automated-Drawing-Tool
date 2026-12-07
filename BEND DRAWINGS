@@ -1,19 +1,21 @@
 Option Explicit On
+
 AddReference "System.Windows.Forms"
 AddReference "System.Drawing"
 
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.6.3
+' V0.7.0
 '
 ' Generates 5-view A3 bend drawings with:
-'   - Startup iProperty dialog to batch-populate standard and
-'     custom iProperties across all processed parts & drawings
+'   - Startup iProperty & Client Logo (.png) dialog to batch-
+'     populate metadata and embed a scaled customer logo into
+'     the title block
 '   - Enlarged Flat Pattern view with native inline Bend Notes
 '     (Direction, Angle & Inner Radius) above each bend line
-'   - Blank overall dims, edge-to-bend dims, and center-to-center
-'     bend web spacing (suppressing redundant full-length dims)
+'   - Extreme-edge blank dims (true arc tangents & nib tips),
+'     edge-to-bend dims, and center-to-center bend web spacing
 '   - Folded Front, Plan, 2x Enlarged Right Side (material-thickness
 '     locked), and Shaded Metal Isometric views
 '   - Crisp 0.18 mm / 0.13 mm line weights + DWG & PDF export
@@ -31,6 +33,13 @@ Public Class BendDrawingConfig
     Public Shared CustomProp_ProjectName As String = "Project Name"
     Public Shared CustomProp_ProjectNumber As String = "Project Number"
     Public Shared CustomProp_ExtraField As String = "Finish"            ' Additional custom iProperty field (rename as needed, e.g., "Finish" or "Batch")
+
+    ' --- Client Logo Embedding Settings (Unipart Title Block "Client:" Box) ---
+    Public Shared DefaultLogoFolder As String = ""                      ' Optional: set to your network Client Logos folder (e.g., "W:\Client Logos")
+    Public Shared LogoBoxRightInsetCM As Double = 0.25                  ' Padding from right edge of title block (cm)
+    Public Shared LogoBoxTopInsetCM As Double = 0.18                    ' Padding from top edge of title block (cm)
+    Public Shared LogoBoxMaxWidthCM As Double = 3.10                    ' Max logo width inside Client box (cm)
+    Public Shared LogoBoxMaxHeightCM As Double = 1.15                   ' Max logo height inside Client box (cm)
 
     ' --- Drawing Types & Auto-Title Templates ({PN} = Project Number, {PNAME} = Project Name, {CLIENT} = Client) ---
     Public Shared DrawingTypeTemplates As New System.Collections.Generic.Dictionary(Of String, String) From {
@@ -84,7 +93,7 @@ End Class
 
 
 ' ============================================================
-' DATA CONTAINER FOR POP-UP iPROPERTY VALUES (PUBLIC FOR THISRULE)
+' DATA CONTAINER FOR POP-UP iPROPERTY & LOGO VALUES
 ' ============================================================
 Public Class BatchPropertyValues
     Public ApplyProperties As Boolean = False
@@ -97,6 +106,8 @@ Public Class BatchPropertyValues
     Public Title As String = ""
     Public ExtraCustomName As String = ""
     Public ExtraCustomValue As String = ""
+    Public ClientLogoPath As String = ""
+    Public HideClientTextWhenLogoUsed As Boolean = True
 End Class
 
 
@@ -115,7 +126,7 @@ Sub Main()
         Exit Sub
     End If
 
-    ' Prompt user for standard & custom iProperties to apply across processed parts & drawings
+    ' Prompt user for standard & custom iProperties + optional Client Logo (.png)
     Dim PropValues As New BatchPropertyValues()
     If BendDrawingConfig.ShowStartupPropertyDialog Then
         If Not PromptForBatchProperties(ActiveDoc, PropValues) Then
@@ -177,13 +188,17 @@ Function PromptForBatchProperties(SeedDoc As Inventor.Document, ByRef OutProps A
     OutProps.Title = dlg.TitleValue
     OutProps.ExtraCustomName = dlg.ExtraCustomNameValue
     OutProps.ExtraCustomValue = dlg.ExtraCustomValue
+    OutProps.ClientLogoPath = dlg.ClientLogoPathValue
+    OutProps.HideClientTextWhenLogoUsed = dlg.HideClientTextWhenLogoUsedValue
     dlg.Dispose()
     Return True
 End Function
 
-Sub ApplyBatchPropertiesToDocument(TargetDoc As Inventor.Document, Props As BatchPropertyValues)
+Sub ApplyBatchPropertiesToDocument(TargetDoc As Inventor.Document, Props As BatchPropertyValues, Optional IsDrawingDoc As Boolean = False)
     If TargetDoc Is Nothing OrElse Props Is Nothing OrElse Not Props.ApplyProperties Then Exit Sub
     If Not TargetDoc.IsModifiable Then Exit Sub
+
+    Dim HasValidLogo As Boolean = (Not String.IsNullOrWhiteSpace(Props.ClientLogoPath) AndAlso System.IO.File.Exists(Props.ClientLogoPath))
 
     ' 1. Standard Summary Information
     If Not String.IsNullOrWhiteSpace(Props.Title) Then WriteSummaryProp(TargetDoc, "Title", Props.Title)
@@ -193,11 +208,20 @@ Sub ApplyBatchPropertiesToDocument(TargetDoc As Inventor.Document, Props As Batc
 
     ' 2. Standard Design Tracking Properties
     If Not String.IsNullOrWhiteSpace(Props.ProjectName) Then WriteDesignProp(TargetDoc, "Project", Props.ProjectName)
-    If Not String.IsNullOrWhiteSpace(Props.Client) Then WriteDesignProp(TargetDoc, "Authority", Props.Client)
     If Not String.IsNullOrWhiteSpace(Props.DrawnBy) Then WriteDesignProp(TargetDoc, "Designer", Props.DrawnBy)
 
+    If Not String.IsNullOrWhiteSpace(Props.Client) Then
+        ' Always store full Client name in Custom iProperties for tables/BOMs;
+        ' optionally blank Authority on the drawing if the Client logo replaces text in the title block
+        If IsDrawingDoc AndAlso HasValidLogo AndAlso Props.HideClientTextWhenLogoUsed Then
+            WriteDesignProp(TargetDoc, "Authority", "")
+        Else
+            WriteDesignProp(TargetDoc, "Authority", Props.Client)
+        End If
+        WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_Client, Props.Client)
+    End If
+
     ' 3. Custom iProperties (User Defined Properties - available for Drawing Tables & Title Blocks)
-    If Not String.IsNullOrWhiteSpace(Props.Client) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_Client, Props.Client)
     If Not String.IsNullOrWhiteSpace(Props.Material) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_Material, Props.Material)
     If Not String.IsNullOrWhiteSpace(Props.ProjectName) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_ProjectName, Props.ProjectName)
     If Not String.IsNullOrWhiteSpace(Props.ProjectNumber) Then WriteCustomProp(TargetDoc, BendDrawingConfig.CustomProp_ProjectNumber, Props.ProjectNumber)
@@ -253,6 +277,102 @@ Sub WriteCustomProp(Doc As Inventor.Document, PropName As String, Val As String)
         customSet.Item(PropName).Value = Val
     Catch
         customSet.Add(Val, PropName)
+    End Try
+End Sub
+
+
+' ============================================================
+' HELPER 9: EMBED & SCALE CLIENT LOGO IN TITLE BLOCK DEFINITION
+' ============================================================
+Sub EmbedClientLogoInTitleBlock(DrawDoc As Inventor.DrawingDocument, Sheet As Inventor.Sheet, LogoFilePath As String)
+    If String.IsNullOrWhiteSpace(LogoFilePath) OrElse Not System.IO.File.Exists(LogoFilePath) Then Exit Sub
+    If Sheet.TitleBlock Is Nothing Then Exit Sub
+
+    Dim TempFlatPngPath As String = ""
+    Try
+        ' Flatten any PNG alpha transparency onto a pure white background so Inventor DWG/PDF
+        ' exports never render transparent pixels as solid black or gray
+        TempFlatPngPath = System.IO.Path.Combine( _
+            System.IO.Path.GetTempPath(), _
+            "UCT_ClientLogo_" & System.Guid.NewGuid().ToString("N") & ".png")
+
+        Using srcImg As System.Drawing.Image = System.Drawing.Image.FromFile(LogoFilePath)
+            Using bmp As New System.Drawing.Bitmap(srcImg.Width, srcImg.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb)
+                bmp.SetResolution(srcImg.HorizontalResolution, srcImg.VerticalResolution)
+                Using g As System.Drawing.Graphics = System.Drawing.Graphics.FromImage(bmp)
+                    g.Clear(System.Drawing.Color.White)
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic
+                    g.DrawImage(srcImg, 0, 0, srcImg.Width, srcImg.Height)
+                End Using
+                bmp.Save(TempFlatPngPath, System.Drawing.Imaging.ImageFormat.Png)
+            End Using
+        End Using
+
+        Dim TBDef As Inventor.TitleBlockDefinition = Sheet.TitleBlock.Definition
+        Dim Sketch As Inventor.DrawingSketch = Nothing
+        TBDef.Edit(Sketch)
+
+        Try
+            ' Determine TitleBlockDefinition local bounds from its sketch entities
+            Dim MaxX As Double = 0.0
+            Dim MaxY As Double = 0.0
+            Dim FoundBounds As Boolean = False
+
+            For Each LineEnt As Inventor.SketchLine In Sketch.SketchLines
+                If LineEnt.StartSketchPoint IsNot Nothing AndAlso LineEnt.EndSketchPoint IsNot Nothing Then
+                    Dim P1 As Inventor.Point2d = LineEnt.StartSketchPoint.Geometry
+                    Dim P2 As Inventor.Point2d = LineEnt.EndSketchPoint.Geometry
+                    If Not FoundBounds Then
+                        MaxX = Math.Max(P1.X, P2.X)
+                        MaxY = Math.Max(P1.Y, P2.Y)
+                        FoundBounds = True
+                    Else
+                        MaxX = Math.Max(MaxX, Math.Max(P1.X, P2.X))
+                        MaxY = Math.Max(MaxY, Math.Max(P1.Y, P2.Y))
+                    End If
+                End If
+            Next
+
+            If Not FoundBounds Then
+                MaxX = 0.0
+                MaxY = 6.5
+            End If
+
+            ' Target Client box rectangle in TitleBlock local coordinates (cm)
+            Dim BoxRight As Double = MaxX - BendDrawingConfig.LogoBoxRightInsetCM
+            Dim BoxTop As Double = MaxY - BendDrawingConfig.LogoBoxTopInsetCM
+            Dim BoxLeft As Double = BoxRight - BendDrawingConfig.LogoBoxMaxWidthCM
+            Dim BoxBottom As Double = BoxTop - BendDrawingConfig.LogoBoxMaxHeightCM
+            Dim BoxCenterX As Double = (BoxLeft + BoxRight) / 2.0
+            Dim BoxCenterY As Double = (BoxBottom + BoxTop) / 2.0
+
+            Dim TG As Inventor.TransientGeometry = ThisApplication.TransientGeometry
+            Dim InitPos As Inventor.Point2d = TG.CreatePoint2d(BoxLeft, BoxTop)
+
+            ' Embed image (Link := False so DWG/PDF is 100% self-contained)
+            Dim SkImg As Inventor.SketchImage = Sketch.SketchImages.Add(TempFlatPngPath, InitPos, False)
+
+            If SkImg.Width > 0.0001 AndAlso SkImg.Height > 0.0001 Then
+                Dim ScaleFactor As Double = Math.Min( _
+                    BendDrawingConfig.LogoBoxMaxWidthCM / SkImg.Width, _
+                    BendDrawingConfig.LogoBoxMaxHeightCM / SkImg.Height)
+
+                SkImg.Width = SkImg.Width * ScaleFactor
+                SkImg.Height = SkImg.Height * ScaleFactor
+
+                ' Center scaled logo inside the Client cell (SketchImage.Position is top-left corner)
+                Dim FinalLeft As Double = BoxCenterX - (SkImg.Width / 2.0)
+                Dim FinalTop As Double = BoxCenterY + (SkImg.Height / 2.0)
+                SkImg.Position = TG.CreatePoint2d(FinalLeft, FinalTop)
+            End If
+        Finally
+            TBDef.ExitEdit(True)
+        End Try
+    Catch
+    Finally
+        If Not String.IsNullOrWhiteSpace(TempFlatPngPath) AndAlso System.IO.File.Exists(TempFlatPngPath) Then
+            Try : System.IO.File.Delete(TempFlatPngPath) : Catch : End Try
+        End If
     End Try
 End Sub
 
@@ -357,7 +477,7 @@ Sub RunBatchAssemblyMode(AssemblyDoc As Inventor.AssemblyDocument, PropValues As
         Dim tx As Inventor.Transaction = Nothing
         Try
             tx = ThisApplication.TransactionManager.StartTransaction(AssemblyDoc, "Sync Assembly Bend Pack iProperties")
-            ApplyBatchPropertiesToDocument(AssemblyDoc, PropValues)
+            ApplyBatchPropertiesToDocument(AssemblyDoc, PropValues, False)
             tx.End()
         Catch
             If tx IsNot Nothing Then Try : tx.Abort() : Catch : End Try
@@ -455,7 +575,7 @@ Function GenerateSingleBendDrawing( _
             Dim PartTx As Inventor.Transaction = Nothing
             Try
                 PartTx = ThisApplication.TransactionManager.StartTransaction(PartDoc, "Sync Part Bend Pack iProperties")
-                ApplyBatchPropertiesToDocument(PartDoc, PropValues)
+                ApplyBatchPropertiesToDocument(PartDoc, PropValues, False)
                 PartTx.End()
             Catch
                 If PartTx IsNot Nothing Then Try : PartTx.Abort() : Catch : End Try
@@ -575,10 +695,13 @@ Function GenerateSingleBendDrawing( _
             AddRightSideViewDimensions(PartDoc, DrawDoc, Sheet, RightView)
         End If
 
-        ' 6B. Sync & Clean Title Block iProperties on the Drawing Document
-        CurrentStep = "6B. PopulateTitleBlockProperties"
+        ' 6B. Sync & Clean Title Block iProperties + Embed Client Logo (.png)
+        CurrentStep = "6B. PopulateTitleBlockPropertiesAndLogo"
         If PropValues IsNot Nothing AndAlso PropValues.ApplyProperties Then
-            ApplyBatchPropertiesToDocument(DrawDoc, PropValues)
+            ApplyBatchPropertiesToDocument(DrawDoc, PropValues, True)
+            If Not String.IsNullOrWhiteSpace(PropValues.ClientLogoPath) Then
+                EmbedClientLogoInTitleBlock(DrawDoc, Sheet, PropValues.ClientLogoPath)
+            End If
         End If
         If BendDrawingConfig.CleanTitleBlockProperties Then
             PopulateCleanTitleBlockProperties(PartDoc, DrawDoc)
@@ -901,6 +1024,7 @@ Sub AddRightSideViewDimensions( _
     End Try
 End Sub
 
+
 ' ============================================================
 ' HELPER 5: FLAT PATTERN BLANK, EDGE-TO-BEND & WEB DIMENSIONS
 '           (SNAPS TO TRUE ARC QUADRANT TANGENTS & LINE TIPS)
@@ -1123,8 +1247,6 @@ Sub AddFlatPatternDimensions( _
 End Sub
 
 Function CreateExtremeIntent(Sheet As Inventor.Sheet, Curve As Inventor.DrawingCurve, NearPt As Inventor.Point2d, Side As String) As Inventor.GeometryIntent
-    ' For circular arcs/circles/ellipses, explicitly bind to the outer tangent quadrant enum
-    ' so Inventor snaps to the tangent extremity rather than the arc center point
     If Curve.CurveType = Inventor.CurveTypeEnum.kCircularArcCurve OrElse _
        Curve.CurveType = Inventor.CurveTypeEnum.kCircleCurve OrElse _
        Curve.CurveType = Inventor.CurveTypeEnum.kEllipticalArcCurve OrElse _
@@ -1144,7 +1266,6 @@ Function CreateExtremeIntent(Sheet As Inventor.Sheet, Curve As Inventor.DrawingC
         End Try
     End If
 
-    ' For straight lines / splines, snap to the exact endpoint closest to the extreme coordinate
     If Curve.StartPoint IsNot Nothing AndAlso Curve.EndPoint IsNot Nothing AndAlso NearPt IsNot Nothing Then
         Try
             If Curve.StartPoint.DistanceTo(NearPt) <= Curve.EndPoint.DistanceTo(NearPt) Then
@@ -1165,6 +1286,7 @@ Function CreateExtremeIntent(Sheet As Inventor.Sheet, Curve As Inventor.DrawingC
 
     Return Sheet.CreateGeometryIntent(Curve)
 End Function
+
 
 ' ============================================================
 ' HELPER 1: LOCK FOLDED FRONT VIEW WITH FLANGES TOWARD VIEWER
@@ -1356,12 +1478,16 @@ End Sub
 
 
 ' ============================================================
-' STARTUP WINDOWS FORM POP-UP (DPI-AWARE TABLE LAYOUT)
+' STARTUP WINDOWS FORM POP-UP (DPI-AWARE + CLIENT LOGO PICKER)
 ' ============================================================
 Public Class BendPackPropertyForm
     Inherits System.Windows.Forms.Form
 
     Private txtClient As System.Windows.Forms.TextBox
+    Private txtLogoPath As System.Windows.Forms.TextBox
+    Private btnBrowseLogo As System.Windows.Forms.Button
+    Private btnClearLogo As System.Windows.Forms.Button
+    Private chkHideClientText As System.Windows.Forms.CheckBox
     Private txtProjNum As System.Windows.Forms.TextBox
     Private txtProjName As System.Windows.Forms.TextBox
     Private cmbMaterial As System.Windows.Forms.ComboBox
@@ -1378,6 +1504,18 @@ Public Class BendPackPropertyForm
     Public ReadOnly Property ClientValue As String
         Get
             Return txtClient.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property ClientLogoPathValue As String
+        Get
+            Return txtLogoPath.Text.Trim()
+        End Get
+    End Property
+
+    Public ReadOnly Property HideClientTextWhenLogoUsedValue As Boolean
+        Get
+            Return chkHideClientText.Checked
         End Get
     End Property
 
@@ -1453,27 +1591,80 @@ Public Class BendPackPropertyForm
         Dim grid As New System.Windows.Forms.TableLayoutPanel()
         With grid
             .ColumnCount = 2
-            .RowCount = 9
+            .RowCount = 11
             .AutoSize = True
             .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink
             .Dock = System.Windows.Forms.DockStyle.Fill
             .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
-            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Absolute, 360))
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Absolute, 380))
         End With
 
         ' Row 0: Client
         txtClient = MakeTextBox(initClient)
         AddFormRow(grid, 0, "Client:", txtClient, boldFont)
 
-        ' Row 1: Project Number
+        ' Row 1: Client Logo File Picker (.png)
+        Dim logoPanel As New System.Windows.Forms.TableLayoutPanel()
+        With logoPanel
+            .ColumnCount = 3
+            .RowCount = 1
+            .Dock = System.Windows.Forms.DockStyle.Fill
+            .AutoSize = True
+            .Margin = New System.Windows.Forms.Padding(8, 4, 0, 2)
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+            .ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+        End With
+
+        txtLogoPath = MakeTextBox("")
+        txtLogoPath.ReadOnly = True
+        txtLogoPath.BackColor = System.Drawing.Color.White
+        txtLogoPath.Margin = New System.Windows.Forms.Padding(0, 1, 6, 1)
+
+        btnBrowseLogo = New System.Windows.Forms.Button()
+        With btnBrowseLogo
+            .Text = "Browse..."
+            .FlatStyle = System.Windows.Forms.FlatStyle.System
+            .AutoSize = True
+            .Padding = New System.Windows.Forms.Padding(8, 1, 8, 1)
+            .Margin = New System.Windows.Forms.Padding(0, 0, 4, 0)
+        End With
+
+        btnClearLogo = New System.Windows.Forms.Button()
+        With btnClearLogo
+            .Text = "Clear"
+            .FlatStyle = System.Windows.Forms.FlatStyle.System
+            .AutoSize = True
+            .Padding = New System.Windows.Forms.Padding(6, 1, 6, 1)
+            .Margin = New System.Windows.Forms.Padding(0)
+        End With
+
+        logoPanel.Controls.Add(txtLogoPath, 0, 0)
+        logoPanel.Controls.Add(btnBrowseLogo, 1, 0)
+        logoPanel.Controls.Add(btnClearLogo, 2, 0)
+        AddFormRow(grid, 1, "Client Logo (.png):", logoPanel, boldFont)
+
+        ' Row 2: Checkbox to suppress Client text in title block when logo is embedded
+        grid.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
+        chkHideClientText = New System.Windows.Forms.CheckBox()
+        With chkHideClientText
+            .Text = "Replace Client text in title block with logo (keeps Client iProperty)"
+            .Checked = True
+            .AutoSize = True
+            .ForeColor = System.Drawing.Color.FromArgb(70, 70, 70)
+            .Margin = New System.Windows.Forms.Padding(8, 0, 0, 6)
+        End With
+        grid.Controls.Add(chkHideClientText, 1, 2)
+
+        ' Row 3: Project Number
         txtProjNum = MakeTextBox(initProjNum)
-        AddFormRow(grid, 1, "Project Number:", txtProjNum, boldFont)
+        AddFormRow(grid, 3, "Project Number:", txtProjNum, boldFont)
 
-        ' Row 2: Project Name
+        ' Row 4: Project Name
         txtProjName = MakeTextBox(initProjName)
-        AddFormRow(grid, 2, "Project Name:", txtProjName, boldFont)
+        AddFormRow(grid, 4, "Project Name:", txtProjName, boldFont)
 
-        ' Row 3: Material (Custom)
+        ' Row 5: Material (Custom)
         cmbMaterial = New System.Windows.Forms.ComboBox()
         With cmbMaterial
             .Dock = System.Windows.Forms.DockStyle.Fill
@@ -1489,9 +1680,9 @@ Public Class BendPackPropertyForm
                 "Galvanised Steel"})
             .Text = initMaterial
         End With
-        AddFormRow(grid, 3, "Material (Custom):", cmbMaterial, boldFont)
+        AddFormRow(grid, 5, "Material (Custom):", cmbMaterial, boldFont)
 
-        ' Row 4: Revision & Drawn By (Split sub-grid)
+        ' Row 6: Revision & Drawn By (Split sub-grid)
         Dim revDrawnPanel As New System.Windows.Forms.TableLayoutPanel()
         With revDrawnPanel
             .ColumnCount = 2
@@ -1508,9 +1699,9 @@ Public Class BendPackPropertyForm
         txtDrawnBy.Margin = New System.Windows.Forms.Padding(0)
         revDrawnPanel.Controls.Add(txtRevision, 0, 0)
         revDrawnPanel.Controls.Add(txtDrawnBy, 1, 0)
-        AddFormRow(grid, 4, "Revision / Drawn By:", revDrawnPanel, boldFont)
+        AddFormRow(grid, 6, "Revision / Drawn By:", revDrawnPanel, boldFont)
 
-        ' Row 5: Drawing Type
+        ' Row 7: Drawing Type
         cmbDrawingType = New System.Windows.Forms.ComboBox()
         With cmbDrawingType
             .Dock = System.Windows.Forms.DockStyle.Fill
@@ -1520,13 +1711,13 @@ Public Class BendPackPropertyForm
                 .Items.Add(k)
             Next
         End With
-        AddFormRow(grid, 5, "Drawing Type:", cmbDrawingType, boldFont)
+        AddFormRow(grid, 7, "Drawing Type:", cmbDrawingType, boldFont)
 
-        ' Row 6: Drawing Title
+        ' Row 8: Drawing Title
         txtTitle = MakeTextBox(initTitle)
-        AddFormRow(grid, 6, "Drawing Title:", txtTitle, boldFont)
+        AddFormRow(grid, 8, "Drawing Title:", txtTitle, boldFont)
 
-        ' Row 7: Additional Custom iProperty (Name + Value split sub-grid)
+        ' Row 9: Additional Custom iProperty (Name + Value split sub-grid)
         Dim customPanel As New System.Windows.Forms.TableLayoutPanel()
         With customPanel
             .ColumnCount = 2
@@ -1543,9 +1734,9 @@ Public Class BendPackPropertyForm
         txtExtraVal.Margin = New System.Windows.Forms.Padding(0)
         customPanel.Controls.Add(txtExtraName, 0, 0)
         customPanel.Controls.Add(txtExtraVal, 1, 0)
-        AddFormRow(grid, 7, "Custom Property:", customPanel, boldFont)
+        AddFormRow(grid, 9, "Custom Property:", customPanel, boldFont)
 
-        ' Row 8: Right-aligned Action Buttons
+        ' Row 10: Right-aligned Action Buttons
         Dim btnPanel As New System.Windows.Forms.FlowLayoutPanel()
         With btnPanel
             .FlowDirection = System.Windows.Forms.FlowDirection.RightToLeft
@@ -1579,12 +1770,14 @@ Public Class BendPackPropertyForm
 
         btnPanel.Controls.Add(btnCancel)
         btnPanel.Controls.Add(btnRun)
-        grid.Controls.Add(btnPanel, 1, 8)
+        grid.Controls.Add(btnPanel, 1, 10)
 
         Me.Controls.Add(grid)
         Me.AcceptButton = btnRun
         Me.CancelButton = btnCancel
 
+        AddHandler btnBrowseLogo.Click, AddressOf OnBrowseLogoClicked
+        AddHandler btnClearLogo.Click, Sub(s, e) txtLogoPath.Text = ""
         AddHandler cmbDrawingType.SelectedIndexChanged, AddressOf OnDrawingTypeOrTextChanged
         AddHandler txtProjName.TextChanged, AddressOf OnDrawingTypeOrTextChanged
         AddHandler txtProjNum.TextChanged, AddressOf OnDrawingTypeOrTextChanged
@@ -1598,6 +1791,28 @@ Public Class BendPackPropertyForm
                 isManualTitleEdit = True
             End If
         End If
+    End Sub
+
+    Private Sub OnBrowseLogoClicked(sender As Object, e As System.EventArgs)
+        Using ofd As New System.Windows.Forms.OpenFileDialog()
+            ofd.Title = "Select Client Logo Image (.png / .jpg)"
+            ofd.Filter = "PNG & Image Files (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg|All Files (*.*)|*.*"
+            If Not String.IsNullOrWhiteSpace(BendDrawingConfig.DefaultLogoFolder) AndAlso _
+               System.IO.Directory.Exists(BendDrawingConfig.DefaultLogoFolder) Then
+                ofd.InitialDirectory = BendDrawingConfig.DefaultLogoFolder
+            End If
+
+            Me.TopMost = False
+            Dim res As System.Windows.Forms.DialogResult = ofd.ShowDialog(Me)
+            Me.TopMost = True
+
+            If res = System.Windows.Forms.DialogResult.OK Then
+                txtLogoPath.Text = ofd.FileName
+                If String.IsNullOrWhiteSpace(txtClient.Text) Then
+                    txtClient.Text = System.IO.Path.GetFileNameWithoutExtension(ofd.FileName)
+                End If
+            End If
+        End Using
     End Sub
 
     Private Sub AddFormRow(grid As System.Windows.Forms.TableLayoutPanel, rowIdx As Integer, labelText As String, ctrl As System.Windows.Forms.Control, f As System.Drawing.Font)
