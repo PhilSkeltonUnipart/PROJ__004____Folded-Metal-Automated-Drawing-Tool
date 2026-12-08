@@ -5,12 +5,16 @@ AddReference "System.Drawing"
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.7.1
+' V0.7.2
 '
 ' Generates 5-view A3 bend drawings with:
 '   - Startup iProperty dialog with optional "Include Client Logo"
 '     toggle that unlocks the .png file picker and embeds a
 '     centered, scaled customer logo underneath the Client text
+'   - Automatic Flat Pattern bend-UP rebuild: skips parts already
+'     majority UP; for majority DOWN or locked A-Side parts, clears
+'     ASideDefinitions, deletes the old flat pattern, and rebuilds
+'     from the opposing broad planar face via Unfold2
 '   - Enlarged Flat Pattern view with native inline Bend Notes
 '     (Direction, Angle & Inner Radius) above each bend line
 '   - Extreme-edge blank dims (true arc tangents & nib tips),
@@ -32,6 +36,9 @@ Public Class BendDrawingConfig
     Public Shared CustomProp_ProjectName As String = "Project Name"
     Public Shared CustomProp_ProjectNumber As String = "Project Number"
     Public Shared CustomProp_ExtraField As String = "Finish"            ' Additional custom iProperty field (rename as needed, e.g., "Finish" or "Batch")
+
+    ' --- Flat Pattern Rebuild Settings ---
+    Public Shared SavePartAfterFlatPatternRebuild As Boolean = True     ' True = saves .ipt after rebuilding a DOWN/locked flat pattern to UP
 
     ' --- Client Logo Embedding Settings (Unipart Title Block "Client:" Box) ---
     Public Shared DefaultLogoFolder As String = ""                      ' Optional: set to your network Client Logos folder (e.g., "W:\Client Logos")
@@ -304,7 +311,6 @@ Sub EmbedClientLogoInTitleBlock(DrawDoc As Inventor.DrawingDocument, Sheet As In
 
         Try
             ' 2. Locate the "Client:" TextBox in TitleBlockDefinition sketch coordinates
-            '    (Do NOT modify its FormattedText so both "Client:" and the client name stay intact)
             Dim ClientLabelBox As Inventor.TextBox = Nothing
             For Each TBText As Inventor.TextBox In Sketch.TextBoxes
                 Dim Txt As String = ""
@@ -320,8 +326,6 @@ Sub EmbedClientLogoInTitleBlock(DrawDoc As Inventor.DrawingDocument, Sheet As In
             Dim LogoTopY As Double
 
             If ClientLabelBox IsNot Nothing Then
-                ' Client cell spans from (Label.Origin.X - ClientCellLeftInsetFromLabelCM)
-                ' across ClientCellWidthCM (same coordinate system proven in V0.7.0)
                 Dim CellLeftX As Double = ClientLabelBox.Origin.X - BendDrawingConfig.ClientCellLeftInsetFromLabelCM
                 CellCenterX = CellLeftX + (BendDrawingConfig.ClientCellWidthCM / 2.0)
                 LogoTopY = ClientLabelBox.Origin.Y - BendDrawingConfig.LogoTopOffsetBelowLabelCM
@@ -569,7 +573,7 @@ Function GenerateSingleBendDrawing( _
             End Try
         End If
 
-        ' 1. Orient Flat Pattern so majority of bends are UP (safely skips if locked)
+        ' 1. Ensure Flat Pattern has majority of bends UP (deletes & re-unfolds via Unfold2 if needed)
         CurrentStep = "1. OrientFlatPatternMajorityUp"
         OrientFlatPatternMajorityUp(PartDoc)
 
@@ -1380,33 +1384,174 @@ End Sub
 
 ' ============================================================
 ' HELPER 2: ORIENT FLAT PATTERN MAJORITY BENDS UP
+'           (CHECKS FIRST; CLEARS A-SIDE & REBUILDS VIA UNFOLD2
+'            ONLY WHEN DOWN BENDS > UP BENDS)
 ' ============================================================
 Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument)
     Try
         Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
-        If Not SMDef.HasFlatPattern Then
-            SMDef.Unfold()
+
+        ' 1. If a flat pattern already exists, verify whether bends are already majority UP
+        If SMDef.HasFlatPattern Then
+            Dim ExistingUp As Integer = 0
+            Dim ExistingDown As Integer = 0
+            CountFlatPatternBendDirections(SMDef.FlatPattern, ExistingUp, ExistingDown)
+
+            ' Skip untouched if already majority UP (and at least one bend was detected)
+            If (ExistingUp + ExistingDown) > 0 AndAlso ExistingUp >= ExistingDown Then
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                Exit Sub
+            End If
         End If
 
-        Dim FP As Inventor.FlatPattern = SMDef.FlatPattern
-        Dim UpCount As Integer = 0
-        Dim DownCount As Integer = 0
-
-        For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendUpFlatPatternEdge, True)
-            UpCount += 1
-        Next
-        For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendDownFlatPatternEdge, True)
-            DownCount += 1
-        Next
-
-        If DownCount > UpCount Then
-            FP.FlipBaseFace()
-            PartDoc.Update2(True)
+        ' 2. Part is read-only: if no flat pattern exists, unfold safely without saving
+        If Not PartDoc.IsModifiable Then
+            If Not SMDef.HasFlatPattern Then
+                Try : SMDef.Unfold() : Catch : End Try
+            End If
+            Exit Sub
         End If
 
-        Try : FP.ExitEdit() : Catch : End Try
+        ' 3. Briefly activate PartDoc if it is only loaded in background assembly memory
+        Dim PrevActiveDoc As Inventor.Document = ThisApplication.ActiveDocument
+        Dim WasOpenVisible As Boolean = (PartDoc.Views.Count > 0)
+
+        Try
+            If Not WasOpenVisible Then
+                ThisApplication.Documents.Open(PartDoc.FullFileName, True)
+            ElseIf PrevActiveDoc IsNot PartDoc Then
+                PartDoc.Activate()
+            End If
+
+            ' Clear any locked A-Side definitions so the base face can be rebuilt cleanly
+            Try
+                While SMDef.ASideDefinitions.Count > 0
+                    SMDef.ASideDefinitions.Item(1).Delete()
+                End While
+            Catch
+            End Try
+
+            ' Delete existing downward-oriented flat pattern
+            If SMDef.HasFlatPattern Then
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                SMDef.FlatPattern.Delete()
+                PartDoc.Update2(True)
+            End If
+
+            ' Find the two largest opposing planar faces on the folded sheet metal body
+            Dim FaceA As Inventor.Face = Nothing
+            Dim FaceB As Inventor.Face = Nothing
+            FindOpposingBroadFaces(SMDef, FaceA, FaceB)
+
+            ' Prefer FaceB first (opposite the primary/etched FaceA), then verify UP vs DOWN
+            Dim PrimaryCandidate As Inventor.Face = If(FaceB IsNot Nothing, FaceB, FaceA)
+            Dim SecondaryCandidate As Inventor.Face = If(FaceB IsNot Nothing, FaceA, Nothing)
+
+            If PrimaryCandidate IsNot Nothing Then
+                SMDef.Unfold2(PrimaryCandidate)
+                PartDoc.Update2(True)
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+
+                Dim NewUp As Integer = 0
+                Dim NewDown As Integer = 0
+                CountFlatPatternBendDirections(SMDef.FlatPattern, NewUp, NewDown)
+
+                ' If PrimaryCandidate still produced majority DOWN bends, rebuild from SecondaryCandidate
+                If NewDown > NewUp AndAlso SecondaryCandidate IsNot Nothing Then
+                    SMDef.FlatPattern.Delete()
+                    PartDoc.Update2(True)
+                    SMDef.Unfold2(SecondaryCandidate)
+                    PartDoc.Update2(True)
+                    Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                End If
+            Else
+                SMDef.Unfold()
+                PartDoc.Update2(True)
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+            End If
+
+            If BendDrawingConfig.SavePartAfterFlatPatternRebuild Then
+                Try : PartDoc.Save2(True) : Catch : End Try
+            End If
+        Finally
+            If Not WasOpenVisible Then
+                Try : PartDoc.Close(True) : Catch : End Try
+            End If
+            If PrevActiveDoc IsNot Nothing Then
+                Try : PrevActiveDoc.Activate() : Catch : End Try
+            End If
+        End Try
     Catch
     End Try
+End Sub
+
+Sub CountFlatPatternBendDirections(FP As Inventor.FlatPattern, ByRef UpCount As Integer, ByRef DownCount As Integer)
+    UpCount = 0
+    DownCount = 0
+    If FP Is Nothing Then Exit Sub
+
+    Try
+        For Each Res As Inventor.FlatBendResult In FP.FlatBendResults
+            If Res Is Nothing Then Continue For
+            If Res.IsDirectionUp Then UpCount += 1 Else DownCount += 1
+        Next
+    Catch
+    End Try
+
+    If (UpCount + DownCount) = 0 Then
+        Try
+            For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendUpFlatPatternEdge, True)
+                UpCount += 1
+            Next
+            For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendDownFlatPatternEdge, True)
+                DownCount += 1
+            Next
+        Catch
+        End Try
+    End If
+End Sub
+
+Sub FindOpposingBroadFaces(SMDef As Inventor.SheetMetalComponentDefinition, ByRef FaceA As Inventor.Face, ByRef FaceB As Inventor.Face)
+    FaceA = Nothing
+    FaceB = Nothing
+
+    Dim MaxArea As Double = -1.0
+    For Each Body As Inventor.SurfaceBody In SMDef.SurfaceBodies
+        If Not Body.IsSolid Then Continue For
+        For Each F As Inventor.Face In Body.Faces
+            If F.SurfaceType = Inventor.SurfaceTypeEnum.kPlaneSurface AndAlso F.Evaluator.Area > MaxArea Then
+                MaxArea = F.Evaluator.Area
+                FaceA = F
+            End If
+        Next
+    Next
+
+    If FaceA Is Nothing Then Exit Sub
+
+    Dim EvalA As Inventor.SurfaceEvaluator = FaceA.Evaluator
+    Dim PA() As Double = {(EvalA.ParamRangeRect.MinPoint.X + EvalA.ParamRangeRect.MaxPoint.X) / 2.0, _
+                          (EvalA.ParamRangeRect.MinPoint.Y + EvalA.ParamRangeRect.MaxPoint.Y) / 2.0}
+    Dim NA() As Double = {}
+    EvalA.GetNormal(PA, NA)
+
+    Dim BestOppArea As Double = -1.0
+    For Each Body As Inventor.SurfaceBody In SMDef.SurfaceBodies
+        If Not Body.IsSolid Then Continue For
+        For Each F As Inventor.Face In Body.Faces
+            If F Is FaceA OrElse F.SurfaceType <> Inventor.SurfaceTypeEnum.kPlaneSurface Then Continue For
+            Dim EvalB As Inventor.SurfaceEvaluator = F.Evaluator
+            Dim PB() As Double = {(EvalB.ParamRangeRect.MinPoint.X + EvalB.ParamRangeRect.MaxPoint.X) / 2.0, _
+                                  (EvalB.ParamRangeRect.MinPoint.Y + EvalB.ParamRangeRect.MaxPoint.Y) / 2.0}
+            Dim NB() As Double = {}
+            EvalB.GetNormal(PB, NB)
+
+            Dim Dot As Double = (NA(0) * NB(0)) + (NA(1) * NB(1)) + (NA(2) * NB(2))
+            If Dot < -0.95 AndAlso EvalB.Area > BestOppArea Then
+                BestOppArea = EvalB.Area
+                FaceB = F
+            End If
+        Next
+    Next
 End Sub
 
 
@@ -1595,7 +1740,7 @@ Public Class BendPackPropertyForm
         grid.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
         chkUseLogo = New System.Windows.Forms.CheckBox()
         With chkUseLogo
-            .Text = "Include Client Logo (.png) in Block"
+            .Text = "Include Client Logo (.png) below Client name in title block"
             .Checked = False
             .AutoSize = True
             .ForeColor = System.Drawing.Color.FromArgb(50, 50, 50)
