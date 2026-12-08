@@ -1,13 +1,17 @@
 Option Explicit On
 AddReference "System.Windows.Forms"
 AddReference "System.Drawing"
+AddReference "PresentationCore"
+AddReference "WindowsBase"
 
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.7.2
+' V0.7.3
 '
 ' Generates 5-view A3 bend drawings with:
+'   - Cross-version .NET 8 & .NET 10 compatibility (WPF WIC
+'     logo compositing and GDI+-handle-free WinForms UI)
 '   - Startup iProperty dialog with optional "Include Client Logo"
 '     toggle that unlocks the .png file picker and embeds a
 '     centered, scaled customer logo underneath the Client text
@@ -41,7 +45,7 @@ Public Class BendDrawingConfig
     Public Shared SavePartAfterFlatPatternRebuild As Boolean = True     ' True = saves .ipt after rebuilding a DOWN/locked flat pattern to UP
 
     ' --- Client Logo Embedding Settings (Unipart Title Block "Client:" Box) ---
-    Public Shared DefaultLogoFolder As String = ""                      ' Optional: set to your network Client Logos folder (e.g., "W:\Client Logos")
+    Public Shared DefaultLogoFolder As String = ""                      ' Optional: set to your network Client Logos folder (e.g., "\\Server\Share\Client Logos")
     Public Shared ClientCellWidthCM As Double = 3.55                    ' Width of the Client cell in the Unipart title block (cm)
     Public Shared ClientCellLeftInsetFromLabelCM As Double = 0.12       ' Distance from left border of Client cell to "Client:" text origin (cm)
     Public Shared LogoTopOffsetBelowLabelCM As Double = 0.62            ' Vertical clearance reserved for "Client:" + Client Name lines (cm)
@@ -279,30 +283,20 @@ End Sub
 
 ' ============================================================
 ' HELPER 9: EMBED & SCALE CLIENT LOGO CENTERED BELOW CLIENT TEXT
-'           (PRESERVES "Client:" AND CLIENT NAME TEXT LINES)
+'           (100% URI-FREE & GDI+-FREE FOR .NET 8 & .NET 10)
 ' ============================================================
 Sub EmbedClientLogoInTitleBlock(DrawDoc As Inventor.DrawingDocument, Sheet As Inventor.Sheet, LogoFilePath As String)
     If String.IsNullOrWhiteSpace(LogoFilePath) OrElse Not System.IO.File.Exists(LogoFilePath) Then Exit Sub
     If Sheet.TitleBlock Is Nothing Then Exit Sub
 
-    Dim TempFlatPngPath As String = ""
+    Dim TempFlatBmpPath As String = ""
     Try
-        ' 1. Flatten PNG transparency onto white background so DWG/PDF exports stay crisp
-        TempFlatPngPath = System.IO.Path.Combine( _
+        ' 1. Flatten PNG/JPG onto a pure white 24-bit BMP without using GDI+ or System.Uri
+        TempFlatBmpPath = System.IO.Path.Combine( _
             System.IO.Path.GetTempPath(), _
-            "UCT_ClientLogo_" & System.Guid.NewGuid().ToString("N") & ".png")
+            "UCT_ClientLogo_" & System.Guid.NewGuid().ToString("N") & ".bmp")
 
-        Using srcImg As System.Drawing.Image = System.Drawing.Image.FromFile(LogoFilePath)
-            Using bmp As New System.Drawing.Bitmap(srcImg.Width, srcImg.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb)
-                bmp.SetResolution(srcImg.HorizontalResolution, srcImg.VerticalResolution)
-                Using g As System.Drawing.Graphics = System.Drawing.Graphics.FromImage(bmp)
-                    g.Clear(System.Drawing.Color.White)
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic
-                    g.DrawImage(srcImg, 0, 0, srcImg.Width, srcImg.Height)
-                End Using
-                bmp.Save(TempFlatPngPath, System.Drawing.Imaging.ImageFormat.Png)
-            End Using
-        End Using
+        FlattenImageToWhiteBmpWpf(LogoFilePath, TempFlatBmpPath)
 
         DrawDoc.Update2(True)
         Dim TBDef As Inventor.TitleBlockDefinition = Sheet.TitleBlock.Definition
@@ -340,7 +334,7 @@ Sub EmbedClientLogoInTitleBlock(DrawDoc As Inventor.DrawingDocument, Sheet As In
             Dim InitPos As Inventor.Point2d = TG.CreatePoint2d(CellCenterX - (BendDrawingConfig.LogoMaxWidthCM / 2.0), LogoTopY)
 
             ' 3. Embed image (Link := False so DWG/PDF is 100% self-contained)
-            Dim SkImg As Inventor.SketchImage = Sketch.SketchImages.Add(TempFlatPngPath, InitPos, False)
+            Dim SkImg As Inventor.SketchImage = Sketch.SketchImages.Add(TempFlatBmpPath, InitPos, False)
 
             If SkImg.Width > 0.0001 AndAlso SkImg.Height > 0.0001 Then
                 Dim ScaleFactor As Double = Math.Min( _
@@ -361,10 +355,87 @@ Sub EmbedClientLogoInTitleBlock(DrawDoc As Inventor.DrawingDocument, Sheet As In
     Catch ex As Exception
         System.Windows.Forms.MessageBox.Show("Logo placement warning: " & ex.Message, "Bend Drawing Generator")
     Finally
-        If Not String.IsNullOrWhiteSpace(TempFlatPngPath) AndAlso System.IO.File.Exists(TempFlatPngPath) Then
-            Try : System.IO.File.Delete(TempFlatPngPath) : Catch : End Try
+        If Not String.IsNullOrWhiteSpace(TempFlatBmpPath) AndAlso System.IO.File.Exists(TempFlatBmpPath) Then
+            Try : System.IO.File.Delete(TempFlatBmpPath) : Catch : End Try
         End If
     End Try
+End Sub
+
+Sub FlattenImageToWhiteBmpWpf(SourceImagePath As String, DestBmpPath As String)
+    ' Load via FileStream (StreamSource) to completely avoid System.Uri type forwarding
+    Dim srcBmp As New System.Windows.Media.Imaging.BitmapImage()
+    Using inStream As New System.IO.FileStream(SourceImagePath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)
+        srcBmp.BeginInit()
+        srcBmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad
+        srcBmp.StreamSource = inStream
+        srcBmp.EndInit()
+    End Using
+    srcBmp.Freeze()
+
+    Dim pxW As Integer = Math.Max(srcBmp.PixelWidth, 1)
+    Dim pxH As Integer = Math.Max(srcBmp.PixelHeight, 1)
+    Dim rect As New System.Windows.Rect(0, 0, pxW, pxH)
+
+    ' Composite transparent pixels onto pure white
+    Dim visual As New System.Windows.Media.DrawingVisual()
+    Using dc As System.Windows.Media.DrawingContext = visual.RenderOpen()
+        dc.DrawRectangle(System.Windows.Media.Brushes.White, Nothing, rect)
+        dc.DrawImage(srcBmp, rect)
+    End Using
+
+    Dim rtb As New System.Windows.Media.Imaging.RenderTargetBitmap( _
+        pxW, pxH, 96.0, 96.0, System.Windows.Media.PixelFormats.Pbgra32)
+    rtb.Render(visual)
+
+    ' Extract Bgra32 pixels and write a standard 24-bit RGB BMP directly (avoids BitmapFrame.Create Uri overloads)
+    Dim srcStride As Integer = pxW * 4
+    Dim bgraPixels((pxH * srcStride) - 1) As Byte
+    rtb.CopyPixels(bgraPixels, srcStride, 0)
+
+    Dim dstRowBytes As Integer = ((pxW * 3) + 3) And (Not 3) ' 4-byte aligned BMP row stride
+    Dim dstImageSize As Integer = dstRowBytes * pxH
+    Dim fileSize As Integer = 54 + dstImageSize
+
+    Using fs As New System.IO.FileStream(DestBmpPath, System.IO.FileMode.Create, System.IO.FileAccess.Write)
+        Using bw As New System.IO.BinaryWriter(fs)
+            ' 14-byte BITMAPFILEHEADER
+            bw.Write(CByte(66)) ' 'B'
+            bw.Write(CByte(77)) ' 'M'
+            bw.Write(CInt(fileSize))
+            bw.Write(CShort(0))
+            bw.Write(CShort(0))
+            bw.Write(CInt(54))
+
+            ' 40-byte BITMAPINFOHEADER
+            bw.Write(CInt(40))
+            bw.Write(CInt(pxW))
+            bw.Write(CInt(pxH)) ' Bottom-up rows
+            bw.Write(CShort(1))
+            bw.Write(CShort(24)) ' 24-bit RGB (no alpha artifacts in DWG/PDF)
+            bw.Write(CInt(0))
+            bw.Write(CInt(dstImageSize))
+            bw.Write(CInt(3780)) ' ~96 DPI
+            bw.Write(CInt(3780))
+            bw.Write(CInt(0))
+            bw.Write(CInt(0))
+
+            ' Write bottom-up 24-bit BGR scanlines
+            Dim rowBuf(dstRowBytes - 1) As Byte
+            For y As Integer = pxH - 1 To 0 Step -1
+                Array.Clear(rowBuf, 0, dstRowBytes)
+                Dim srcRowOffset As Integer = y * srcStride
+                Dim dstOffset As Integer = 0
+                For x As Integer = 0 To pxW - 1
+                    Dim sIdx As Integer = srcRowOffset + (x * 4)
+                    rowBuf(dstOffset) = bgraPixels(sIdx)         ' B
+                    rowBuf(dstOffset + 1) = bgraPixels(sIdx + 1) ' G
+                    rowBuf(dstOffset + 2) = bgraPixels(sIdx + 2) ' R
+                    dstOffset += 3
+                Next
+                bw.Write(rowBuf)
+            Next
+        End Using
+    End Using
 End Sub
 
 
@@ -1610,7 +1681,7 @@ End Sub
 
 
 ' ============================================================
-' STARTUP WINDOWS FORM POP-UP (DPI-AWARE + OPTIONAL LOGO PICKER)
+' STARTUP WINDOWS FORM POP-UP (.NET 8 & .NET 10 COMPATIBLE)
 ' ============================================================
 Public Class BendPackPropertyForm
     Inherits System.Windows.Forms.Form
@@ -1705,9 +1776,6 @@ Public Class BendPackPropertyForm
         initMaterial As String, initRevision As String, initDrawnBy As String, _
         initTitle As String, initExtraName As String, initExtraVal As String)
 
-        Dim uiFont As New System.Drawing.Font("Artifakt Element", 9.0F, System.Drawing.FontStyle.Regular)
-        Dim boldFont As New System.Drawing.Font("Artifakt Element", 9.0F, System.Drawing.FontStyle.Bold)
-
         Me.Text = "Bend Drawing Pack - Sync Part & Drawing iProperties"
         Me.FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog
         Me.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
@@ -1715,7 +1783,6 @@ Public Class BendPackPropertyForm
         Me.MinimizeBox = False
         Me.TopMost = True
         Me.BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
-        Me.Font = uiFont
         Me.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi
         Me.AutoSize = True
         Me.AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink
@@ -1734,7 +1801,7 @@ Public Class BendPackPropertyForm
 
         ' Row 0: Client
         txtClient = MakeTextBox(initClient)
-        AddFormRow(grid, 0, "Client:", txtClient, boldFont)
+        AddFormRow(grid, 0, "Client:", txtClient)
 
         ' Row 1: Opt-in Checkbox to enable Client Logo picker
         grid.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
@@ -1792,7 +1859,6 @@ Public Class BendPackPropertyForm
         Dim lblLogo As New System.Windows.Forms.Label()
         With lblLogo
             .Text = "Logo File:"
-            .Font = boldFont
             .ForeColor = System.Drawing.Color.FromArgb(40, 40, 40)
             .AutoSize = True
             .Anchor = System.Windows.Forms.AnchorStyles.Left
@@ -1805,11 +1871,11 @@ Public Class BendPackPropertyForm
 
         ' Row 3: Project Number
         txtProjNum = MakeTextBox(initProjNum)
-        AddFormRow(grid, 3, "Project Number:", txtProjNum, boldFont)
+        AddFormRow(grid, 3, "Project Number:", txtProjNum)
 
         ' Row 4: Project Name
         txtProjName = MakeTextBox(initProjName)
-        AddFormRow(grid, 4, "Project Name:", txtProjName, boldFont)
+        AddFormRow(grid, 4, "Project Name:", txtProjName)
 
         ' Row 5: Material (Custom)
         cmbMaterial = New System.Windows.Forms.ComboBox()
@@ -1827,7 +1893,7 @@ Public Class BendPackPropertyForm
                 "Galvanised Steel"})
             .Text = initMaterial
         End With
-        AddFormRow(grid, 5, "Material (Custom):", cmbMaterial, boldFont)
+        AddFormRow(grid, 5, "Material (Custom):", cmbMaterial)
 
         ' Row 6: Revision & Drawn By (Split sub-grid)
         Dim revDrawnPanel As New System.Windows.Forms.TableLayoutPanel()
@@ -1846,7 +1912,7 @@ Public Class BendPackPropertyForm
         txtDrawnBy.Margin = New System.Windows.Forms.Padding(0)
         revDrawnPanel.Controls.Add(txtRevision, 0, 0)
         revDrawnPanel.Controls.Add(txtDrawnBy, 1, 0)
-        AddFormRow(grid, 6, "Revision / Drawn By:", revDrawnPanel, boldFont)
+        AddFormRow(grid, 6, "Revision / Drawn By:", revDrawnPanel)
 
         ' Row 7: Drawing Type
         cmbDrawingType = New System.Windows.Forms.ComboBox()
@@ -1858,11 +1924,11 @@ Public Class BendPackPropertyForm
                 .Items.Add(k)
             Next
         End With
-        AddFormRow(grid, 7, "Drawing Type:", cmbDrawingType, boldFont)
+        AddFormRow(grid, 7, "Drawing Type:", cmbDrawingType)
 
         ' Row 8: Drawing Title
         txtTitle = MakeTextBox(initTitle)
-        AddFormRow(grid, 8, "Drawing Title:", txtTitle, boldFont)
+        AddFormRow(grid, 8, "Drawing Title:", txtTitle)
 
         ' Row 9: Additional Custom iProperty (Name + Value split sub-grid)
         Dim customPanel As New System.Windows.Forms.TableLayoutPanel()
@@ -1881,7 +1947,7 @@ Public Class BendPackPropertyForm
         txtExtraVal.Margin = New System.Windows.Forms.Padding(0)
         customPanel.Controls.Add(txtExtraName, 0, 0)
         customPanel.Controls.Add(txtExtraVal, 1, 0)
-        AddFormRow(grid, 9, "Custom Property:", customPanel, boldFont)
+        AddFormRow(grid, 9, "Custom Property:", customPanel)
 
         ' Row 10: Right-aligned Action Buttons
         Dim btnPanel As New System.Windows.Forms.FlowLayoutPanel()
@@ -1955,7 +2021,7 @@ Public Class BendPackPropertyForm
             End If
 
             Me.TopMost = False
-            Dim res As System.Windows.Forms.DialogResult = ofd.ShowDialog(Me)
+            Dim res As System.Windows.Forms.DialogResult = ofd.ShowDialog()
             Me.TopMost = True
 
             If res = System.Windows.Forms.DialogResult.OK Then
@@ -1967,12 +2033,11 @@ Public Class BendPackPropertyForm
         End Using
     End Sub
 
-    Private Sub AddFormRow(grid As System.Windows.Forms.TableLayoutPanel, rowIdx As Integer, labelText As String, ctrl As System.Windows.Forms.Control, f As System.Drawing.Font)
+    Private Sub AddFormRow(grid As System.Windows.Forms.TableLayoutPanel, rowIdx As Integer, labelText As String, ctrl As System.Windows.Forms.Control)
         grid.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
         Dim lbl As New System.Windows.Forms.Label()
         With lbl
             .Text = labelText
-            .Font = f
             .ForeColor = System.Drawing.Color.FromArgb(40, 40, 40)
             .AutoSize = True
             .Anchor = System.Windows.Forms.AnchorStyles.Left
