@@ -7,11 +7,11 @@ AddReference "WindowsBase"
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.7.3
+' V0.7.4
 '
 ' Generates 5-view A3 bend drawings with:
-'   - Cross-version .NET 8 & .NET 10 compatibility (WPF WIC
-'     logo compositing and GDI+-handle-free WinForms UI)
+'   - Full .NET 8 & .NET 10 workstation compatibility (WPF WIC
+'     stream logo compositing and IButtonControl/IHandle-free UI)
 '   - Startup iProperty dialog with optional "Include Client Logo"
 '     toggle that unlocks the .png file picker and embeds a
 '     centered, scaled customer logo underneath the Client text
@@ -31,7 +31,7 @@ AddReference "WindowsBase"
 
 Public Class BendDrawingConfig
     ' --- Template Path ---
-    Public Shared TemplatePath As String = "C:\Users\Public\Documents\Autodesk\Inventor 2025\Templates\en-US\UCT Folded\UCT-A3-Folded.dwg"
+    Public Shared TemplatePath As String = "V:\05 Engineering\05-02 CAD\AutoDesk\UCT - Content Centre\02 - UCT Automated DWG Files\UCT Folded Part Templates\UCT-A3-Folded.dwg"
 
     ' --- Startup iProperty Pop-Up Settings ---
     Public Shared ShowStartupPropertyDialog As Boolean = True           ' True = shows pop-up at start to populate part & drawing iProperties
@@ -185,7 +185,7 @@ Function PromptForBatchProperties(SeedDoc As Inventor.Document, ByRef OutProps A
 
     Dim res As System.Windows.Forms.DialogResult = dlg.ShowDialog()
     If res <> System.Windows.Forms.DialogResult.OK Then
-        dlg.Dispose()
+        dlg = Nothing
         Return False
     End If
 
@@ -201,7 +201,7 @@ Function PromptForBatchProperties(SeedDoc As Inventor.Document, ByRef OutProps A
     OutProps.ExtraCustomValue = dlg.ExtraCustomValue
     OutProps.UseClientLogo = dlg.UseClientLogoValue
     OutProps.ClientLogoPath = dlg.ClientLogoPathValue
-    dlg.Dispose()
+    dlg = Nothing
     Return True
 End Function
 
@@ -1782,6 +1782,7 @@ Public Class BendPackPropertyForm
         Me.MaximizeBox = False
         Me.MinimizeBox = False
         Me.TopMost = True
+        Me.KeyPreview = True
         Me.BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
         Me.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi
         Me.AutoSize = True
@@ -1986,9 +1987,13 @@ Public Class BendPackPropertyForm
         grid.Controls.Add(btnPanel, 1, 10)
 
         Me.Controls.Add(grid)
-        Me.AcceptButton = btnRun
-        Me.CancelButton = btnCancel
 
+        AddHandler Me.KeyDown, Sub(s, e)
+                                   If e.KeyCode = System.Windows.Forms.Keys.Escape Then
+                                       Me.DialogResult = System.Windows.Forms.DialogResult.Cancel
+                                       Me.Close()
+                                   End If
+                               End Sub
         AddHandler chkUseLogo.CheckedChanged, Sub(s, e)
                                                   lblLogo.Visible = chkUseLogo.Checked
                                                   logoPanel.Visible = chkUseLogo.Checked
