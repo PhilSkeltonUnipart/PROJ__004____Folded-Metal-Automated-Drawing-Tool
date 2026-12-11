@@ -7,7 +7,7 @@ AddReference "WindowsBase"
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.7.4
+' V0.7.5
 '
 ' Generates 5-view A3 bend drawings with:
 '   - Full .NET 8 & .NET 10 workstation compatibility (WPF WIC
@@ -19,11 +19,14 @@ AddReference "WindowsBase"
 '     majority UP; for majority DOWN or locked A-Side parts, clears
 '     ASideDefinitions, deletes the old flat pattern, and rebuilds
 '     from the opposing broad planar face via Unfold2
+'   - Adaptive Flat, Right Side, and Isometric view scaling using a
+'     fine-grained clean ratio ladder (1:1 through 1:100) so every
+'     part maximizes its A3 zone without messy decimal scales
 '   - Enlarged Flat Pattern view with native inline Bend Notes
 '     (Direction, Angle & Inner Radius) above each bend line
 '   - Extreme-edge blank dims (true arc tangents & nib tips),
 '     edge-to-bend dims, and center-to-center bend web spacing
-'   - Folded Front, Plan, 2x Enlarged Right Side (material-thickness
+'   - Folded Front, Plan, Enlarged Right Side (material-thickness
 '     locked), and Shaded Metal Isometric views
 '   - Crisp 0.18 mm / 0.13 mm line weights + DWG & PDF export
 ' ============================================================
@@ -45,7 +48,7 @@ Public Class BendDrawingConfig
     Public Shared SavePartAfterFlatPatternRebuild As Boolean = True     ' True = saves .ipt after rebuilding a DOWN/locked flat pattern to UP
 
     ' --- Client Logo Embedding Settings (Unipart Title Block "Client:" Box) ---
-    Public Shared DefaultLogoFolder As String = ""                      ' Optional: set to your network Client Logos folder (e.g., "\\Server\Share\Client Logos")
+    Public Shared DefaultLogoFolder As String = "V:\05 Engineering\05-02 CAD\AutoDesk\UCT - Content Centre\05 - UCT Client Logo PNGs"
     Public Shared ClientCellWidthCM As Double = 3.55                    ' Width of the Client cell in the Unipart title block (cm)
     Public Shared ClientCellLeftInsetFromLabelCM As Double = 0.12       ' Distance from left border of Client cell to "Client:" text origin (cm)
     Public Shared LogoTopOffsetBelowLabelCM As Double = 0.62            ' Vertical clearance reserved for "Client:" + Client Name lines (cm)
@@ -83,9 +86,12 @@ Public Class BendDrawingConfig
     Public Shared ShowBendCenterlines As Boolean = True
     Public Shared AddFlatPatternBendNotes As Boolean = True             ' True = places native Bend Notes (Direction, Angle, Radius) above bend lines
     Public Shared OffsetFromBendLineMM As Double = 1.5                  ' Clearance above dashed bend centerline (mm)
-    Public Shared TargetFlatWidthMM As Double = 240.0                   ' Enlarged bounding box width on A3 sheet
-    Public Shared TargetFlatHeightMM As Double = 70.0                   ' Enlarged bounding box height on A3 sheet
-    Public Shared SideViewScaleMultiplier As Double = 2.0               ' 2x enlarged cross-section profile so thickness & flange dims never collide
+    Public Shared TargetFlatWidthMM As Double = 215.0                   ' Max flat pattern width on A3 left zone (keeps clear of Iso view)
+    Public Shared TargetFlatHeightMM As Double = 56.0                   ' Max flat pattern height on A3 top-left zone (keeps clear of view title)
+    Public Shared SideViewScaleMultiplier As Double = 2.0               ' Base multiplier for Right Side profile
+    Public Shared TargetSideViewSizeMM As Double = 46.0                 ' Target box size (mm) for Side View cross-section on long parts
+    Public Shared TargetIsoWidthMM As Double = 148.0                    ' Max Isometric view width (mm) in top-right zone
+    Public Shared TargetIsoHeightMM As Double = 78.0                    ' Max Isometric view height (mm) in top-right zone
 
     ' --- Flat Pattern Dimension Toggles & Offsets (mm on sheet) ---
     Public Shared AddOverallBlankDimensions As Boolean = True
@@ -707,9 +713,9 @@ Function GenerateSingleBendDrawing( _
         Dim BottomView As Inventor.DrawingView = Sheet.DrawingViews.AddProjectedView( _
             FrontView, PtBottom, Inventor.DrawingViewStyleEnum.kFromBaseDrawingViewStyle)
 
-        ' 3D. Middle-Right: Enlarged Folded Right Side View (2x scale so profile & thickness dims are clear)
+        ' 3D. Middle-Right: Enlarged Folded Right Side View (sized to fit side-view zone cleanly)
         CurrentStep = "3D. AddBaseView (Enlarged RightView)"
-        Dim SideScale As Double = Math.Min(ViewScale * BendDrawingConfig.SideViewScaleMultiplier, 2.0)
+        Dim SideScale As Double = CalculateOptimalSideScale(PartDoc, ViewScale)
         Dim PtRight As Inventor.Point2d = TG.CreatePoint2d(31.5, 14.5)
         Dim RightView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
             PartDoc, PtRight, SideScale, _
@@ -720,11 +726,12 @@ Function GenerateSingleBendDrawing( _
         AlignRightSideViewToFront(FrontView, RightView)
         DrawDoc.Update2(True)
 
-        ' 3E. Top-Right: Folded Isometric View (Shaded Metal Appearance)
+        ' 3E. Top-Right: Folded Isometric View (independently bounded to top-right quadrant)
         CurrentStep = "3E. AddBaseView (IsoView)"
-        Dim PtIso As Inventor.Point2d = TG.CreatePoint2d(32.5, 22.5)
+        Dim IsoScale As Double = CalculateOptimalIsoScale(PartDoc, ViewScale)
+        Dim PtIso As Inventor.Point2d = TG.CreatePoint2d(32.5, 22.8)
         Dim IsoView As Inventor.DrawingView = Sheet.DrawingViews.AddBaseView( _
-            PartDoc, PtIso, ViewScale, _
+            PartDoc, PtIso, IsoScale, _
             Inventor.ViewOrientationTypeEnum.kIsoTopRightViewOrientation, _
             Inventor.DrawingViewStyleEnum.kShadedDrawingViewStyle, _
             "", Nothing, FoldedOptions)
@@ -934,7 +941,7 @@ End Sub
 
 ' ============================================================
 ' HELPER 6: RIGHT SIDE-VIEW PROFILE DIMENSIONS
-'           (MATCHES EXACT MATERIAL THICKNESS FROM PART)
+'           (ISOLATED TRY/CATCH BLOCKS + TAB/NIB FILTERING)
 ' ============================================================
 Sub AddRightSideViewDimensions( _
     PartDoc As Inventor.PartDocument, _
@@ -977,110 +984,150 @@ Sub AddRightSideViewDimensions( _
             End If
         Next
 
+        ' Minimum segment length (cm on sheet) to ignore tiny end-nibs/notches when picking outer bounding edges
+        Dim MinOuterHorizLenCM As Double = Math.Min(0.25, SideView.Width * 0.15)
+        Dim MinOuterVertLenCM As Double = Math.Min(0.25, SideView.Height * 0.15)
+
         Dim TopSeg As Inventor.DrawingCurve = Nothing, BottomSeg As Inventor.DrawingCurve = Nothing
         Dim LeftSeg As Inventor.DrawingCurve = Nothing, RightSeg As Inventor.DrawingCurve = Nothing
         Dim MaxY As Double = Double.MinValue, MinY As Double = Double.MaxValue
         Dim MinX As Double = Double.MaxValue, MaxX As Double = Double.MinValue
 
+        ' Pass 1: Filter out short end-tabs/nibs
         For Each HC As Inventor.DrawingCurve In HorizCurves
+            Dim SegLenX As Double = Math.Abs(HC.EndPoint.X - HC.StartPoint.X)
+            If SegLenX < MinOuterHorizLenCM Then Continue For
             Dim MidY As Double = (HC.StartPoint.Y + HC.EndPoint.Y) / 2.0
             If MidY > MaxY Then MaxY = MidY : TopSeg = HC
             If MidY < MinY Then MinY = MidY : BottomSeg = HC
         Next
 
         For Each VC As Inventor.DrawingCurve In VertCurves
+            Dim SegLenY As Double = Math.Abs(VC.EndPoint.Y - VC.StartPoint.Y)
+            If SegLenY < MinOuterVertLenCM Then Continue For
             Dim MidX As Double = (VC.StartPoint.X + VC.EndPoint.X) / 2.0
             If MidX < MinX Then MinX = MidX : LeftSeg = VC
             If MidX > MaxX Then MaxX = MidX : RightSeg = VC
         Next
 
-        If LeftSeg IsNot Nothing AndAlso RightSeg IsNot Nothing Then
-            Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftSeg)
-            Dim IntentR As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightSeg)
-            Dim TextPtW As Inventor.Point2d = TG.CreatePoint2d(ViewMidX, ViewTop + OffsetCM)
-            GenDims.AddLinear(TextPtW, IntentL, IntentR, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
-        End If
-
-        If TopSeg IsNot Nothing AndAlso BottomSeg IsNot Nothing Then
-            Dim IntentT As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopSeg)
-            Dim IntentB As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottomSeg)
-            Dim TextPtH As Inventor.Point2d = TG.CreatePoint2d(ViewRight + OffsetCM, ViewMidY)
-            GenDims.AddLinear(TextPtH, IntentT, IntentB, Inventor.DimensionTypeEnum.kVerticalDimensionType)
-        End If
-
-        Dim BestH1 As Inventor.DrawingCurve = Nothing, BestH2 As Inventor.DrawingCurve = Nothing
-        Dim BestHScore As Double = Double.MinValue
-
-        For i As Integer = 0 To HorizCurves.Count - 2
-            Dim Y1 As Double = (HorizCurves(i).StartPoint.Y + HorizCurves(i).EndPoint.Y) / 2.0
-            Dim MinX1 As Double = Math.Min(HorizCurves(i).StartPoint.X, HorizCurves(i).EndPoint.X)
-            Dim MaxX1 As Double = Math.Max(HorizCurves(i).StartPoint.X, HorizCurves(i).EndPoint.X)
-            If (MaxX1 - MinX1) < 0.05 Then Continue For
-
-            For j As Integer = i + 1 To HorizCurves.Count - 1
-                Dim Y2 As Double = (HorizCurves(j).StartPoint.Y + HorizCurves(j).EndPoint.Y) / 2.0
-                Dim MinX2 As Double = Math.Min(HorizCurves(j).StartPoint.X, HorizCurves(j).EndPoint.X)
-                Dim MaxX2 As Double = Math.Max(HorizCurves(j).StartPoint.X, HorizCurves(j).EndPoint.X)
-                If (MaxX2 - MinX2) < 0.05 Then Continue For
-
-                Dim GapCM As Double = Math.Abs(Y1 - Y2)
-                If Math.Abs(GapCM - ExpectedGapCM) <= GapToleranceCM Then
-                    Dim OverlapX As Double = Math.Min(MaxX1, MaxX2) - Math.Max(MinX1, MinX2)
-                    If OverlapX > 0.03 Then
-                        Dim MidPairY As Double = (Y1 + Y2) / 2.0
-                        Dim Score As Double = OverlapX + (MidPairY * 0.05)
-                        If Score > BestHScore Then
-                            BestHScore = Score
-                            BestH1 = HorizCurves(i)
-                            BestH2 = HorizCurves(j)
-                        End If
-                    End If
-                End If
+        ' Pass 2 Fallback: If a very small flange had no segments >= MinOuterLen, allow any segment
+        If TopSeg Is Nothing OrElse BottomSeg Is Nothing Then
+            MaxY = Double.MinValue : MinY = Double.MaxValue
+            For Each HC As Inventor.DrawingCurve In HorizCurves
+                Dim MidY As Double = (HC.StartPoint.Y + HC.EndPoint.Y) / 2.0
+                If MidY > MaxY Then MaxY = MidY : TopSeg = HC
+                If MidY < MinY Then MinY = MidY : BottomSeg = HC
             Next
-        Next
+        End If
 
-        If BestH1 IsNot Nothing AndAlso BestH2 IsNot Nothing Then
-            Dim YMid As Double = ((BestH1.StartPoint.Y + BestH1.EndPoint.Y) + (BestH2.StartPoint.Y + BestH2.EndPoint.Y)) / 4.0
-            Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestH1)
-            Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestH2)
-            Dim TextPtT As Inventor.Point2d = TG.CreatePoint2d(ViewLeft - OffsetCM, YMid)
-            GenDims.AddLinear(TextPtT, Int1, Int2, Inventor.DimensionTypeEnum.kVerticalDimensionType)
-        Else
-            Dim BestV1 As Inventor.DrawingCurve = Nothing, BestV2 As Inventor.DrawingCurve = Nothing
-            Dim BestVScore As Double = Double.MinValue
+        If LeftSeg Is Nothing OrElse RightSeg Is Nothing Then
+            MinX = Double.MaxValue : MaxX = Double.MinValue
+            For Each VC As Inventor.DrawingCurve In VertCurves
+                Dim MidX As Double = (VC.StartPoint.X + VC.EndPoint.X) / 2.0
+                If MidX < MinX Then MinX = MidX : LeftSeg = VC
+                If MidX > MaxX Then MaxX = MidX : RightSeg = VC
+            Next
+        End If
 
-            For i As Integer = 0 To VertCurves.Count - 2
-                Dim X1 As Double = (VertCurves(i).StartPoint.X + VertCurves(i).EndPoint.X) / 2.0
-                Dim MinY1 As Double = Math.Min(VertCurves(i).StartPoint.Y, VertCurves(i).EndPoint.Y)
-                Dim MaxY1 As Double = Math.Max(VertCurves(i).StartPoint.Y, VertCurves(i).EndPoint.Y)
-                If (MaxY1 - MinY1) < 0.05 Then Continue For
+        ' 1. Overall Profile Width (Horizontal) — Isolated Try/Catch
+        Try
+            If LeftSeg IsNot Nothing AndAlso RightSeg IsNot Nothing AndAlso LeftSeg IsNot RightSeg Then
+                Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftSeg)
+                Dim IntentR As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightSeg)
+                Dim TextPtW As Inventor.Point2d = TG.CreatePoint2d(ViewMidX, ViewTop + OffsetCM)
+                GenDims.AddLinear(TextPtW, IntentL, IntentR, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+            End If
+        Catch
+        End Try
 
-                For j As Integer = i + 1 To VertCurves.Count - 1
-                    Dim X2 As Double = (VertCurves(j).StartPoint.X + VertCurves(j).EndPoint.X) / 2.0
-                    Dim MinY2 As Double = Math.Min(VertCurves(j).StartPoint.Y, VertCurves(j).EndPoint.Y)
-                    Dim MaxY2 As Double = Math.Max(VertCurves(j).StartPoint.Y, VertCurves(j).EndPoint.Y)
-                    If (MaxY2 - MinY2) < 0.05 Then Continue For
+        ' 2. Overall Profile Height (Vertical) — Isolated Try/Catch
+        Try
+            If TopSeg IsNot Nothing AndAlso BottomSeg IsNot Nothing AndAlso TopSeg IsNot BottomSeg Then
+                Dim IntentT As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopSeg)
+                Dim IntentB As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottomSeg)
+                Dim TextPtH As Inventor.Point2d = TG.CreatePoint2d(ViewRight + OffsetCM, ViewMidY)
+                GenDims.AddLinear(TextPtH, IntentT, IntentB, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+            End If
+        Catch
+        End Try
 
-                    Dim GapCM As Double = Math.Abs(X1 - X2)
+        ' 3. Exact Material Thickness — Isolated Try/Catch
+        Try
+            Dim BestH1 As Inventor.DrawingCurve = Nothing, BestH2 As Inventor.DrawingCurve = Nothing
+            Dim BestHScore As Double = Double.MinValue
+
+            For i As Integer = 0 To HorizCurves.Count - 2
+                Dim Y1 As Double = (HorizCurves(i).StartPoint.Y + HorizCurves(i).EndPoint.Y) / 2.0
+                Dim MinX1 As Double = Math.Min(HorizCurves(i).StartPoint.X, HorizCurves(i).EndPoint.X)
+                Dim MaxX1 As Double = Math.Max(HorizCurves(i).StartPoint.X, HorizCurves(i).EndPoint.X)
+                If (MaxX1 - MinX1) < 0.05 Then Continue For
+
+                For j As Integer = i + 1 To HorizCurves.Count - 1
+                    Dim Y2 As Double = (HorizCurves(j).StartPoint.Y + HorizCurves(j).EndPoint.Y) / 2.0
+                    Dim MinX2 As Double = Math.Min(HorizCurves(j).StartPoint.X, HorizCurves(j).EndPoint.X)
+                    Dim MaxX2 As Double = Math.Max(HorizCurves(j).StartPoint.X, HorizCurves(j).EndPoint.X)
+                    If (MaxX2 - MinX2) < 0.05 Then Continue For
+
+                    Dim GapCM As Double = Math.Abs(Y1 - Y2)
                     If Math.Abs(GapCM - ExpectedGapCM) <= GapToleranceCM Then
-                        Dim OverlapY As Double = Math.Min(MaxY1, MaxY2) - Math.Max(MinY1, MinY2)
-                        If OverlapY > 0.03 AndAlso OverlapY > BestVScore Then
-                            BestVScore = OverlapY
-                            BestV1 = VertCurves(i)
-                            BestV2 = VertCurves(j)
+                        Dim OverlapX As Double = Math.Min(MaxX1, MaxX2) - Math.Max(MinX1, MinX2)
+                        If OverlapX > 0.03 Then
+                            Dim MidPairY As Double = (Y1 + Y2) / 2.0
+                            Dim Score As Double = OverlapX + (MidPairY * 0.05)
+                            If Score > BestHScore Then
+                                BestHScore = Score
+                                BestH1 = HorizCurves(i)
+                                BestH2 = HorizCurves(j)
+                            End If
                         End If
                     End If
                 Next
             Next
 
-            If BestV1 IsNot Nothing AndAlso BestV2 IsNot Nothing Then
-                Dim XMid As Double = ((BestV1.StartPoint.X + BestV1.EndPoint.X) + (BestV2.StartPoint.X + BestV2.EndPoint.X)) / 4.0
-                Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestV1)
-                Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestV2)
-                Dim TextPtT As Inventor.Point2d = TG.CreatePoint2d(XMid, ViewBottom - OffsetCM)
-                GenDims.AddLinear(TextPtT, Int1, Int2, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+            If BestH1 IsNot Nothing AndAlso BestH2 IsNot Nothing Then
+                Dim YMid As Double = ((BestH1.StartPoint.Y + BestH1.EndPoint.Y) + (BestH2.StartPoint.Y + BestH2.EndPoint.Y)) / 4.0
+                Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestH1)
+                Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestH2)
+                Dim TextPtT As Inventor.Point2d = TG.CreatePoint2d(ViewLeft - OffsetCM, YMid)
+                GenDims.AddLinear(TextPtT, Int1, Int2, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+            Else
+                Dim BestV1 As Inventor.DrawingCurve = Nothing, BestV2 As Inventor.DrawingCurve = Nothing
+                Dim BestVScore As Double = Double.MinValue
+
+                For i As Integer = 0 To VertCurves.Count - 2
+                    Dim X1 As Double = (VertCurves(i).StartPoint.X + VertCurves(i).EndPoint.X) / 2.0
+                    Dim MinY1 As Double = Math.Min(VertCurves(i).StartPoint.Y, VertCurves(i).EndPoint.Y)
+                    Dim MaxY1 As Double = Math.Max(VertCurves(i).StartPoint.Y, VertCurves(i).EndPoint.Y)
+                    If (MaxY1 - MinY1) < 0.05 Then Continue For
+
+                    For j As Integer = i + 1 To VertCurves.Count - 1
+                        Dim X2 As Double = (VertCurves(j).StartPoint.X + VertCurves(j).EndPoint.X) / 2.0
+                        Dim MinY2 As Double = Math.Min(VertCurves(j).StartPoint.Y, VertCurves(j).EndPoint.Y)
+                        Dim MaxY2 As Double = Math.Max(VertCurves(j).StartPoint.Y, VertCurves(j).EndPoint.Y)
+                        If (MaxY2 - MinY2) < 0.05 Then Continue For
+
+                        Dim GapCM As Double = Math.Abs(X1 - X2)
+                        If Math.Abs(GapCM - ExpectedGapCM) <= GapToleranceCM Then
+                            Dim OverlapY As Double = Math.Min(MaxY1, MaxY2) - Math.Max(MinY1, MinY2)
+                            If OverlapY > 0.03 AndAlso OverlapY > BestVScore Then
+                                BestVScore = OverlapY
+                                BestV1 = VertCurves(i)
+                                BestV2 = VertCurves(j)
+                            End If
+                        End If
+                    Next
+                Next
+
+                If BestV1 IsNot Nothing AndAlso BestV2 IsNot Nothing Then
+                    Dim XMid As Double = ((BestV1.StartPoint.X + BestV1.EndPoint.X) + (BestV2.StartPoint.X + BestV2.EndPoint.X)) / 4.0
+                    Dim Int1 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestV1)
+                    Dim Int2 As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BestV2)
+                    Dim TextPtT As Inventor.Point2d = TG.CreatePoint2d(XMid, ViewBottom - OffsetCM)
+                    GenDims.AddLinear(TextPtT, Int1, Int2, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+                End If
             End If
-        End If
+        Catch
+        End Try
 
     Catch
     End Try
@@ -1627,8 +1674,46 @@ End Sub
 
 
 ' ============================================================
-' HELPER 3: PICK CLEAN STANDARD SCALE FOR A3 SHEET
+' HELPER 3: PICK CLEAN STANDARD SCALES FOR FLAT, SIDE & ISO VIEWS
 ' ============================================================
+Function SnapToStandardScale(RawScale As Double, Optional MinScale As Double = 0.01, Optional MaxScale As Double = 2.0) As Double
+    ' Fine-grained clean architectural/engineering ratios (1:N integers + 1:1.5 & 1:2.5)
+    ' Keeps every view within ~85-98% of its target bounding box without messy decimals
+    Dim StandardScales As Double() = { _
+        2.0, _
+        1.0, _
+        1.0 / 1.5, _
+        1.0 / 2.0, _
+        1.0 / 2.5, _
+        1.0 / 3.0, _
+        1.0 / 4.0, _
+        1.0 / 5.0, _
+        1.0 / 6.0, _
+        1.0 / 7.0, _
+        1.0 / 8.0, _
+        1.0 / 9.0, _
+        1.0 / 10.0, _
+        1.0 / 12.0, _
+        1.0 / 14.0, _
+        1.0 / 15.0, _
+        1.0 / 16.0, _
+        1.0 / 18.0, _
+        1.0 / 20.0, _
+        1.0 / 25.0, _
+        1.0 / 30.0, _
+        1.0 / 40.0, _
+        1.0 / 50.0, _
+        1.0 / 60.0, _
+        1.0 / 75.0, _
+        1.0 / 100.0}
+
+    Dim Clamped As Double = Math.Max(MinScale, Math.Min(MaxScale, RawScale))
+    For Each S As Double In StandardScales
+        If S <= Clamped + 0.0001 Then Return S
+    Next
+    Return MinScale
+End Function
+
 Function CalculateOptimalScale(PartDoc As Inventor.PartDocument) As Double
     Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
     Dim FP As Inventor.FlatPattern = SMDef.FlatPattern
@@ -1645,11 +1730,43 @@ Function CalculateOptimalScale(PartDoc As Inventor.PartDocument) As Double
         BendDrawingConfig.TargetFlatWidthMM / MaxDimMM, _
         If(MinDimMM > 0, BendDrawingConfig.TargetFlatHeightMM / MinDimMM, 1.0))
 
-    Dim StandardScales As Double() = {1.0, 0.5, 0.25, 0.2, 0.1, 0.05, 0.04, 0.025, 0.02, 0.01}
-    For Each S As Double In StandardScales
-        If S <= RawScale Then Return S
-    Next
-    Return 0.01
+    Return SnapToStandardScale(RawScale, 0.01, 1.0)
+End Function
+
+Function CalculateOptimalSideScale(PartDoc As Inventor.PartDocument, BaseFlatScale As Double) As Double
+    Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+    Dim Box As Inventor.Box = SMDef.RangeBox
+
+    Dim DimsMM As Double() = { _
+        PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.X - Box.MinPoint.X), "cm", "mm"), _
+        PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.Y - Box.MinPoint.Y), "cm", "mm"), _
+        PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.Z - Box.MinPoint.Z), "cm", "mm")}
+    Array.Sort(DimsMM) ' DimsMM(0) = smallest, DimsMM(1) = profile max, DimsMM(2) = longest extrusion length
+
+    Dim ProfileMaxMM As Double = Math.Max(DimsMM(1), 1.0)
+    Dim FitProfileScale As Double = BendDrawingConfig.TargetSideViewSizeMM / ProfileMaxMM
+    Dim DesiredScale As Double = Math.Max(BaseFlatScale * BendDrawingConfig.SideViewScaleMultiplier, FitProfileScale)
+
+    Return SnapToStandardScale(DesiredScale, 0.05, 2.0)
+End Function
+
+Function CalculateOptimalIsoScale(PartDoc As Inventor.PartDocument, BaseFlatScale As Double) As Double
+    Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+    Dim Box As Inventor.Box = SMDef.RangeBox
+
+    Dim Dx As Double = PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.X - Box.MinPoint.X), "cm", "mm")
+    Dim Dy As Double = PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.Y - Box.MinPoint.Y), "cm", "mm")
+    Dim Dz As Double = PartDoc.UnitsOfMeasure.ConvertUnits(Math.Abs(Box.MaxPoint.Z - Box.MinPoint.Z), "cm", "mm")
+
+    ' Approximate isometric projected footprint
+    Dim IsoProjW As Double = Math.Max((Dx + Dz) * 0.72, 1.0)
+    Dim IsoProjH As Double = Math.Max(Dy + ((Dx + Dz) * 0.36), 1.0)
+
+    Dim FitIsoScale As Double = Math.Min( _
+        BendDrawingConfig.TargetIsoWidthMM / IsoProjW, _
+        BendDrawingConfig.TargetIsoHeightMM / IsoProjH)
+
+    Return SnapToStandardScale(FitIsoScale, 0.01, 1.0)
 End Function
 
 
