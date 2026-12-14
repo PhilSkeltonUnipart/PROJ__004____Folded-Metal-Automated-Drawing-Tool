@@ -7,7 +7,7 @@ AddReference "WindowsBase"
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.7.5
+' V0.7.5.1
 '
 ' Generates 5-view A3 bend drawings with:
 '   - Full .NET 8 & .NET 10 workstation compatibility (WPF WIC
@@ -70,6 +70,7 @@ Public Class BendDrawingConfig
         "00000-XXX-XX00-00", _
         "0000-XX00-00", _
         "00000-XX000-00XX", _
+		"00000-XX00-00XX", _
         "00000-XX00-00"}
 
     Public Shared EnforceNamingConventionInBatch As Boolean = True       ' True = batch mode only processes matching filenames
