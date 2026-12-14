@@ -7,7 +7,7 @@ AddReference "WindowsBase"
 ' ============================================================
 ' ONE-CLICK BEND DRAWING PACK GENERATOR (Part + Batch Assembly)
 '
-' V0.7.5.1
+' V0.7.6.0
 '
 ' Generates 5-view A3 bend drawings with:
 '   - Full .NET 8 & .NET 10 workstation compatibility (WPF WIC
@@ -939,10 +939,10 @@ Sub ExportDrawingToPDF(DrawDoc As Inventor.DrawingDocument, PdfFilePath As Strin
     PDFAddIn.SaveCopyAs(DrawDoc, Context, Options, DataMedium)
 End Sub
 
-
 ' ============================================================
 ' HELPER 6: RIGHT SIDE-VIEW PROFILE DIMENSIONS
-'           (ISOLATED TRY/CATCH BLOCKS + TAB/NIB FILTERING)
+'           (2D SILHOUETTE FURTHEST FLAT EDGES FOR MAX WIDTH
+'            & MAX HEIGHT + SINGLE MATERIAL THICKNESS)
 ' ============================================================
 Sub AddRightSideViewDimensions( _
     PartDoc As Inventor.PartDocument, _
@@ -968,6 +968,7 @@ Sub AddRightSideViewDimensions( _
         Dim ViewMidX As Double = (ViewLeft + ViewRight) / 2.0
         Dim ViewMidY As Double = (ViewTop + ViewBottom) / 2.0
 
+        ' Collect all 2D horizontal and vertical flat edges in the Side View
         Dim HorizCurves As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
         Dim VertCurves As New System.Collections.Generic.List(Of Inventor.DrawingCurve)
 
@@ -977,82 +978,102 @@ Sub AddRightSideViewDimensions( _
 
                 Dim Dx As Double = Math.Abs(Curve.EndPoint.X - Curve.StartPoint.X)
                 Dim Dy As Double = Math.Abs(Curve.EndPoint.Y - Curve.StartPoint.Y)
-                If Dx > Dy * 5.0 Then
+                If Dx > Dy * 5.0 AndAlso Dx > 0.01 Then
                     HorizCurves.Add(Curve)
-                ElseIf Dy > Dx * 5.0 Then
+                ElseIf Dy > Dx * 5.0 AndAlso Dy > 0.01 Then
                     VertCurves.Add(Curve)
                 End If
             End If
         Next
 
-        ' Minimum segment length (cm on sheet) to ignore tiny end-nibs/notches when picking outer bounding edges
-        Dim MinOuterHorizLenCM As Double = Math.Min(0.25, SideView.Width * 0.15)
-        Dim MinOuterVertLenCM As Double = Math.Min(0.25, SideView.Height * 0.15)
-
-        Dim TopSeg As Inventor.DrawingCurve = Nothing, BottomSeg As Inventor.DrawingCurve = Nothing
-        Dim LeftSeg As Inventor.DrawingCurve = Nothing, RightSeg As Inventor.DrawingCurve = Nothing
-        Dim MaxY As Double = Double.MinValue, MinY As Double = Double.MaxValue
-        Dim MinX As Double = Double.MaxValue, MaxX As Double = Double.MinValue
-
-        ' Pass 1: Filter out short end-tabs/nibs
-        For Each HC As Inventor.DrawingCurve In HorizCurves
-            Dim SegLenX As Double = Math.Abs(HC.EndPoint.X - HC.StartPoint.X)
-            If SegLenX < MinOuterHorizLenCM Then Continue For
-            Dim MidY As Double = (HC.StartPoint.Y + HC.EndPoint.Y) / 2.0
-            If MidY > MaxY Then MaxY = MidY : TopSeg = HC
-            If MidY < MinY Then MinY = MidY : BottomSeg = HC
-        Next
-
-        For Each VC As Inventor.DrawingCurve In VertCurves
-            Dim SegLenY As Double = Math.Abs(VC.EndPoint.Y - VC.StartPoint.Y)
-            If SegLenY < MinOuterVertLenCM Then Continue For
-            Dim MidX As Double = (VC.StartPoint.X + VC.EndPoint.X) / 2.0
-            If MidX < MinX Then MinX = MidX : LeftSeg = VC
-            If MidX > MaxX Then MaxX = MidX : RightSeg = VC
-        Next
-
-        ' Pass 2 Fallback: If a very small flange had no segments >= MinOuterLen, allow any segment
-        If TopSeg Is Nothing OrElse BottomSeg Is Nothing Then
-            MaxY = Double.MinValue : MinY = Double.MaxValue
-            For Each HC As Inventor.DrawingCurve In HorizCurves
-                Dim MidY As Double = (HC.StartPoint.Y + HC.EndPoint.Y) / 2.0
-                If MidY > MaxY Then MaxY = MidY : TopSeg = HC
-                If MidY < MinY Then MinY = MidY : BottomSeg = HC
-            Next
-        End If
-
-        If LeftSeg Is Nothing OrElse RightSeg Is Nothing Then
-            MinX = Double.MaxValue : MaxX = Double.MinValue
-            For Each VC As Inventor.DrawingCurve In VertCurves
-                Dim MidX As Double = (VC.StartPoint.X + VC.EndPoint.X) / 2.0
-                If MidX < MinX Then MinX = MidX : LeftSeg = VC
-                If MidX > MaxX Then MaxX = MidX : RightSeg = VC
-            Next
-        End If
-
-        ' 1. Overall Profile Width (Horizontal) — Isolated Try/Catch
+        ' ------------------------------------------------------------
+        ' 1. EXTERNAL MAX WIDTH (FURTHEST LEFT & RIGHT FLAT EDGES)
+        ' ------------------------------------------------------------
         Try
-            If LeftSeg IsNot Nothing AndAlso RightSeg IsNot Nothing AndAlso LeftSeg IsNot RightSeg Then
-                Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftSeg)
-                Dim IntentR As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightSeg)
-                Dim TextPtW As Inventor.Point2d = TG.CreatePoint2d(ViewMidX, ViewTop + OffsetCM)
-                GenDims.AddLinear(TextPtW, IntentL, IntentR, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+            If VertCurves.Count >= 2 Then
+                Dim MinX As Double = Double.MaxValue
+                Dim MaxX As Double = Double.MinValue
+                For Each VC As Inventor.DrawingCurve In VertCurves
+                    Dim X As Double = (VC.StartPoint.X + VC.EndPoint.X) / 2.0
+                    If X < MinX Then MinX = X
+                    If X > MaxX Then MaxX = X
+                Next
+
+                ' Band tolerance ignores tiny corner-relief nibs (< 0.45 * thickness) while keeping flange tips
+                Dim EdgeBandCM As Double = Math.Max(ExpectedGapCM * 0.45, 0.04)
+                Dim LeftSeg As Inventor.DrawingCurve = Nothing
+                Dim RightSeg As Inventor.DrawingCurve = Nothing
+                Dim BestLeftLen As Double = -1.0
+                Dim BestRightLen As Double = -1.0
+
+                For Each VC As Inventor.DrawingCurve In VertCurves
+                    Dim X As Double = (VC.StartPoint.X + VC.EndPoint.X) / 2.0
+                    Dim LenY As Double = Math.Abs(VC.EndPoint.Y - VC.StartPoint.Y)
+                    If Math.Abs(X - MinX) <= EdgeBandCM AndAlso LenY > BestLeftLen Then
+                        BestLeftLen = LenY
+                        LeftSeg = VC
+                    End If
+                    If Math.Abs(X - MaxX) <= EdgeBandCM AndAlso LenY > BestRightLen Then
+                        BestRightLen = LenY
+                        RightSeg = VC
+                    End If
+                Next
+
+                If LeftSeg IsNot Nothing AndAlso RightSeg IsNot Nothing AndAlso LeftSeg IsNot RightSeg AndAlso (MaxX - MinX) > (ExpectedGapCM * 1.5) Then
+                    Dim IntentL As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(LeftSeg)
+                    Dim IntentR As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(RightSeg)
+                    Dim TextPtW As Inventor.Point2d = TG.CreatePoint2d(ViewMidX, ViewTop + OffsetCM)
+                    GenDims.AddLinear(TextPtW, IntentL, IntentR, Inventor.DimensionTypeEnum.kHorizontalDimensionType)
+                End If
             End If
         Catch
         End Try
 
-        ' 2. Overall Profile Height (Vertical) — Isolated Try/Catch
+        ' ------------------------------------------------------------
+        ' 2. EXTERNAL MAX HEIGHT (FURTHEST TOP & BOTTOM FLAT EDGES)
+        ' ------------------------------------------------------------
         Try
-            If TopSeg IsNot Nothing AndAlso BottomSeg IsNot Nothing AndAlso TopSeg IsNot BottomSeg Then
-                Dim IntentT As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopSeg)
-                Dim IntentB As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottomSeg)
-                Dim TextPtH As Inventor.Point2d = TG.CreatePoint2d(ViewRight + OffsetCM, ViewMidY)
-                GenDims.AddLinear(TextPtH, IntentT, IntentB, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+            If HorizCurves.Count >= 2 Then
+                Dim MaxY As Double = Double.MinValue
+                Dim MinY As Double = Double.MaxValue
+                For Each HC As Inventor.DrawingCurve In HorizCurves
+                    Dim Y As Double = (HC.StartPoint.Y + HC.EndPoint.Y) / 2.0
+                    If Y > MaxY Then MaxY = Y
+                    If Y < MinY Then MinY = Y
+                Next
+
+                Dim EdgeBandCM As Double = Math.Max(ExpectedGapCM * 0.45, 0.04)
+                Dim TopSeg As Inventor.DrawingCurve = Nothing
+                Dim BottomSeg As Inventor.DrawingCurve = Nothing
+                Dim BestTopLen As Double = -1.0
+                Dim BestBotLen As Double = -1.0
+
+                For Each HC As Inventor.DrawingCurve In HorizCurves
+                    Dim Y As Double = (HC.StartPoint.Y + HC.EndPoint.Y) / 2.0
+                    Dim LenX As Double = Math.Abs(HC.EndPoint.X - HC.StartPoint.X)
+                    If Math.Abs(Y - MaxY) <= EdgeBandCM AndAlso LenX > BestTopLen Then
+                        BestTopLen = LenX
+                        TopSeg = HC
+                    End If
+                    If Math.Abs(Y - MinY) <= EdgeBandCM AndAlso LenX > BestBotLen Then
+                        BestBotLen = LenX
+                        BottomSeg = HC
+                    End If
+                Next
+
+                If TopSeg IsNot Nothing AndAlso BottomSeg IsNot Nothing AndAlso TopSeg IsNot BottomSeg AndAlso (MaxY - MinY) > (ExpectedGapCM * 1.5) Then
+                    Dim IntentT As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(TopSeg)
+                    Dim IntentB As Inventor.GeometryIntent = Sheet.CreateGeometryIntent(BottomSeg)
+                    Dim TextPtH As Inventor.Point2d = TG.CreatePoint2d(ViewRight + OffsetCM, ViewMidY)
+                    GenDims.AddLinear(TextPtH, IntentT, IntentB, Inventor.DimensionTypeEnum.kVerticalDimensionType)
+                End If
             End If
         Catch
         End Try
 
-        ' 3. Exact Material Thickness — Isolated Try/Catch
+        ' ------------------------------------------------------------
+        ' 3. SINGLE MATERIAL THICKNESS DIMENSION (LEFT OR BOTTOM)
+        ' ------------------------------------------------------------
         Try
             Dim BestH1 As Inventor.DrawingCurve = Nothing, BestH2 As Inventor.DrawingCurve = Nothing
             Dim BestHScore As Double = Double.MinValue
@@ -1073,8 +1094,9 @@ Sub AddRightSideViewDimensions( _
                     If Math.Abs(GapCM - ExpectedGapCM) <= GapToleranceCM Then
                         Dim OverlapX As Double = Math.Min(MaxX1, MaxX2) - Math.Max(MinX1, MinX2)
                         If OverlapX > 0.03 Then
-                            Dim MidPairY As Double = (Y1 + Y2) / 2.0
-                            Dim Score As Double = OverlapX + (MidPairY * 0.05)
+                            Dim MidPairX As Double = (Math.Max(MinX1, MinX2) + Math.Min(MaxX1, MaxX2)) / 2.0
+                            Dim LeftBias As Double = (ViewRight - MidPairX) * 0.05
+                            Dim Score As Double = OverlapX + LeftBias
                             If Score > BestHScore Then
                                 BestHScore = Score
                                 BestH1 = HorizCurves(i)
@@ -1133,7 +1155,6 @@ Sub AddRightSideViewDimensions( _
     Catch
     End Try
 End Sub
-
 
 ' ============================================================
 ' HELPER 5: FLAT PATTERN BLANK, EDGE-TO-BEND & WEB DIMENSIONS
